@@ -15801,48 +15801,69 @@ async def _hb_check_open_citizens(ctx, chat_id, g):
     if doc is None:
         g.night_done.add("doctor")
     elif getattr(g, "night_nato_target", None) is not None:
-        # 🕵️ شبِ ناتویی: دکتر سیو ندارد. اگر قابلیتِ «شبِ بعد ۲ سیو» را هنوز مصرف نکرده،
-        #    می‌تواند همین امشب از آن استفاده کند. ۲ سیوی که برای امشب داشت، منقضی می‌شود.
+        # 🕵️ شبِ ناتویی: دکتر سیو ندارد.
+        #    • ۲ سیوی که برای امشب داشت (دیشب سیو نداد) → به شبِ بعد منتقل می‌شود.
+        #    • قابلیتِ ۲ سیو را هنوز مصرف نکرده → شبِ بعد از او پرسیده می‌شود ۲ سیو می‌زند یا نه.
         duid = g.seats[doc][0]
-        g.hb_doc_double = False
-        g.night_doc_saved = []
-        if getattr(g, "hb_doc_skip_used", False):
-            g.night_done.add("doctor")
-            await _night_report(ctx, g, "💉 دکتر → شبِ ناتویی؛ سیو ندارد")
-            try:
-                await ctx.bot.send_message(duid, "🕵️ امشب ناتویی شد — سیو نداری.")
-            except Exception:
-                pass
+        _n = int(g.night_number or 0)
+        _dfrom = getattr(g, "hb_doc_double_from", None)
+        _due = bool(getattr(g, "hb_doc_double", False)) and (_dfrom is None or _n == int(_dfrom) + 1)
+        _pm_txt, _rep = "🕵️ امشب ناتویی شد — سیو نداری.", ""
+        if _due:
+            g.hb_doc_double = True
+            g.hb_doc_double_from = _n
+            _pm_txt += "\n💉 ۲ سیوت برای شبِ بعد می‌ماند."
+            _rep = " (۲ سیوش به شبِ بعد رفت)"
         else:
-            m = await _safe_pm(ctx, duid,
-                               "🕵️ امشب ناتویی شد — سیو نداری.\n"
-                               "می‌خواهی از قابلیتت استفاده کنی؟ شبِ بعد ۲ سیو داری (یک‌بار در کلِ بازی).",
-                               InlineKeyboardMarkup([
-                                   [InlineKeyboardButton("✅ بله — شبِ بعد ۲ سیو", callback_data="hb_doc_skip")],
-                                   [InlineKeyboardButton("🚫 نه — نگهش می‌دارم", callback_data="hb_doc_rest")]]))
-            if m:
-                g.night_pm_msgs[duid] = m.message_id
+            g.hb_doc_double = False
+            if not getattr(g, "hb_doc_skip_used", False):
+                g.hb_doc_offer_from = _n
+                _rep = " (شبِ بعد از او پرسیده می‌شود ۲ سیو می‌زند یا نه)"
+        g.night_doc_saved = []
+        g.night_done.add("doctor")
+        await _night_report(ctx, g, "💉 دکتر → شبِ ناتویی؛ سیو ندارد" + _rep)
+        try:
+            await ctx.bot.send_message(duid, _pm_txt)
+        except Exception:
+            pass
     else:
         duid = g.seats[doc][0]
-        # 💉 ۲ سیو فقط شبِ «بلافاصله بعد از» ردِ سیو به انتخابِ خودِ دکتر. هیچ اکتِ دیگری
-        #    (مثلاً ناتویی) آن را نمی‌سازد و اگر آن شب مصرف نشد، منقضی می‌شود.
+        # 💉 ۲ سیو فقط شبِ «بلافاصله بعد از» ردِ سیو به انتخابِ خودِ دکتر و اگر آن شب مصرف
+        #    نشد، منقضی می‌شود. (شبِ ناتویی که سیو ندارد، یک شب جلو می‌رود — بالا)
         _dfrom = getattr(g, "hb_doc_double_from", None)
         _dbl = bool(getattr(g, "hb_doc_double", False)) and (
             _dfrom is None or int(g.night_number or 0) == int(_dfrom) + 1)
         if getattr(g, "hb_doc_double", False) and not _dbl:
             g.hb_doc_double = False
-        need = 2 if _dbl else 1
-        g.night_doc_need = need
-        kb = _kb_night_seats(_hb_doc_targets(g, doc), g, "hb_doc_",
-                             selected=set(), confirm_cb="hb_doc_ok")
-        rows = list(kb.inline_keyboard)
-        if need == 1 and not getattr(g, "hb_doc_skip_used", False):
-            rows.append([InlineKeyboardButton("🚫 امشب سیو نمی‌دهم (شب بعد ۲ سیو — یک‌بار در بازی)",
-                                              callback_data="hb_doc_skip")])
-        m = await _safe_pm(ctx, duid, f"💉 چه کسی را سیو می‌دهی؟ ({need} نفر)",
-                           InlineKeyboardMarkup(rows))
-        if m:
-            g.night_pm_msgs[duid] = m.message_id
+        # 🕵️ دیشب ناتویی بود و قابلیتِ ۲ سیو را هنوز دارد → اول بپرس
+        _ofr = getattr(g, "hb_doc_offer_from", None)
+        if _ofr is not None and (_dbl or getattr(g, "hb_doc_skip_used", False)
+                                 or int(g.night_number or 0) != int(_ofr) + 1):
+            g.hb_doc_offer_from = None
+            _ofr = None
+        if _ofr is not None:
+            g.night_doc_need = 1
+            m = await _safe_pm(ctx, duid,
+                               "💉 دیشب ناتویی بود و سیو نداشتی.\n"
+                               "امشب از ۲ سیو استفاده می‌کنی؟ (یک‌بار در کلِ بازی)",
+                               InlineKeyboardMarkup([
+                                   [InlineKeyboardButton("✅ بله — امشب ۲ سیو", callback_data="hb_docq_yes")],
+                                   [InlineKeyboardButton("🚫 نه — ۱ سیو", callback_data="hb_docq_no")]]))
+            if m:
+                g.night_pm_msgs[duid] = m.message_id
+        else:
+            need = 2 if _dbl else 1
+            g.night_doc_need = need
+            kb = _kb_night_seats(_hb_doc_targets(g, doc), g, "hb_doc_",
+                                 selected=set(), confirm_cb="hb_doc_ok")
+            rows = list(kb.inline_keyboard)
+            if need == 1 and not getattr(g, "hb_doc_skip_used", False):
+                rows.append([InlineKeyboardButton("🚫 امشب سیو نمی‌دهم (شب بعد ۲ سیو — یک‌بار در بازی)",
+                                                  callback_data="hb_doc_skip")])
+            m = await _safe_pm(ctx, duid, f"💉 چه کسی را سیو می‌دهی؟ ({need} نفر)",
+                               InlineKeyboardMarkup(rows))
+            if m:
+                g.night_pm_msgs[duid] = m.message_id
     # 🏛 معمار
     mm = _find_seat_by_role(g, _R_HB_MEMAR)
     if mm is None or getattr(g, "memar_used", False):
@@ -16396,15 +16417,28 @@ async def handle_hanibal_callback(update, ctx):
         await _hb_check_open_avenger(ctx, chat_id, g)
         return
 
-    if data == "hb_doc_rest":
-        # 🕵️ شبِ ناتویی: دکتر قابلیتِ ۲ سیو را برای بعد نگه داشت
-        g.night_doc_saved = []
-        g.night_doc_sel.pop(uid, None)
-        g.night_done.add("doctor")
+    if data in ("hb_docq_yes", "hb_docq_no"):
+        # 🕵️ شبِ بعد از ناتویی: دکتر ۲ سیو می‌زند (قابلیت مصرف می‌شود) یا ۱ سیو (قابلیت می‌ماند)
+        doc = _seat_of_uid(g, uid)
+        _ofr = getattr(g, "hb_doc_offer_from", None)
+        if (doc is None or _ofr is None or int(g.night_number or 0) != int(_ofr) + 1
+                or "doctor" in (g.night_done or set())):
+            return    # کیبوردِ کهنه
+        g.hb_doc_offer_from = None
+        need = 1
+        if data == "hb_docq_yes":
+            g.hb_doc_skip_used = True     # قابلیتِ ۲ سیو (یک‌بار در کلِ بازی) همین حالا مصرف شد
+            need = 2
+        g.night_doc_need = need
         store.save()
-        await _close_pm(ctx, uid, mid, "🕵️ امشب سیو نداری — قابلیتِ «شبِ بعد ۲ سیو» برایت ماند.")
-        await _night_report(ctx, g, "💉 دکتر → شبِ ناتویی؛ سیو ندارد (قابلیتِ ۲ سیو را نگه داشت)")
-        await _hb_check_open_avenger(ctx, chat_id, g)
+        kb = _kb_night_seats(_hb_doc_targets(g, doc), g, "hb_doc_",
+                             selected=set(), confirm_cb="hb_doc_ok")
+        rows = list(kb.inline_keyboard)
+        if need == 1 and not getattr(g, "hb_doc_skip_used", False):
+            rows.append([InlineKeyboardButton("🚫 امشب سیو نمی‌دهم (شب بعد ۲ سیو — یک‌بار در بازی)",
+                                              callback_data="hb_doc_skip")])
+        await _edit_pm(ctx, uid, mid, f"💉 چه کسی را سیو می‌دهی؟ ({need} نفر)",
+                       InlineKeyboardMarkup(rows))
         return
 
     if data == "hb_doc_ok":
@@ -26685,6 +26719,7 @@ async def shuffle_and_assign(
     g.hb_doc_self = 0
     g.hb_doc_double = False
     g.hb_doc_double_from = None
+    g.hb_doc_offer_from = None
     g.hb_doc_skip_used = False
     g.hb_bond = None
     g.hb_shadow_last = None
