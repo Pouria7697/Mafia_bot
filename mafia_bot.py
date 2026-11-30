@@ -15745,6 +15745,7 @@ async def _hb_open_mafia(ctx, chat_id, g):
     # 🔫 ترتیبِ تصمیم‌گیرِ شات: رئیس‌مافیا → سایه → هانیبال → هر مافیای دیگر (جذب‌شده).
     #    رئیس که نباشد، شات دستِ سایه است و سایه دو اکته می‌شود (سایه + شات)؛
     #    رئیس و سایه که نباشند، دستِ هانیبال و او دو اکته می‌شود (بافت + شات).
+    #    🕵️ ناتویی (یک‌بار در کلِ بازی) مالِ تیم است و همراهِ شات به همین ترتیب منتقل می‌شود.
     boss = _find_seat_by_role(g, _R_HB_BOSS)
     decider = boss or _find_seat_by_role(g, _R_HB_SHADOW) or hb
     if decider is None:
@@ -15755,7 +15756,7 @@ async def _hb_open_mafia(ctx, chat_id, g):
     else:
         g.night_decider_seat = decider
         rows = [[InlineKeyboardButton("🔫 شات", callback_data="hb_act_shot")]]
-        if decider == boss and not g.nato_used:
+        if not g.nato_used:
             rows.append([InlineKeyboardButton("🕵️ ناتویی", callback_data="hb_act_nato")])
         _duid = g.seats[decider][0]
         _old_pm = (g.night_pm_msgs or {}).get(_duid)
@@ -15799,6 +15800,28 @@ async def _hb_check_open_citizens(ctx, chat_id, g):
     doc = _find_seat_by_role(g, _R_DOCTOR)
     if doc is None:
         g.night_done.add("doctor")
+    elif getattr(g, "night_nato_target", None) is not None:
+        # 🕵️ شبِ ناتویی: دکتر سیو ندارد. اگر قابلیتِ «شبِ بعد ۲ سیو» را هنوز مصرف نکرده،
+        #    می‌تواند همین امشب از آن استفاده کند. ۲ سیوی که برای امشب داشت، منقضی می‌شود.
+        duid = g.seats[doc][0]
+        g.hb_doc_double = False
+        g.night_doc_saved = []
+        if getattr(g, "hb_doc_skip_used", False):
+            g.night_done.add("doctor")
+            await _night_report(ctx, g, "💉 دکتر → شبِ ناتویی؛ سیو ندارد")
+            try:
+                await ctx.bot.send_message(duid, "🕵️ امشب ناتویی شد — سیو نداری.")
+            except Exception:
+                pass
+        else:
+            m = await _safe_pm(ctx, duid,
+                               "🕵️ امشب ناتویی شد — سیو نداری.\n"
+                               "می‌خواهی از قابلیتت استفاده کنی؟ شبِ بعد ۲ سیو داری (یک‌بار در کلِ بازی).",
+                               InlineKeyboardMarkup([
+                                   [InlineKeyboardButton("✅ بله — شبِ بعد ۲ سیو", callback_data="hb_doc_skip")],
+                                   [InlineKeyboardButton("🚫 نه — نگهش می‌دارم", callback_data="hb_doc_rest")]]))
+            if m:
+                g.night_pm_msgs[duid] = m.message_id
     else:
         duid = g.seats[doc][0]
         # 💉 ۲ سیو فقط شبِ «بلافاصله بعد از» ردِ سیو به انتخابِ خودِ دکتر. هیچ اکتِ دیگری
@@ -15889,7 +15912,7 @@ async def _resolve_hanibal(ctx, chat_id, g):
             await _night_report(ctx, g, "🛡 زرهِ قهرمان شات را گرفت — خودش نمی‌فهمد؛ زره افتاد.")
         else:
             dead.add(st); reasons[st] = "شلیک مافیا"
-    # 🕵️ ناتویی رئیس
+    # 🕵️ ناتویی (تیمِ مافیا)
     nt = getattr(g, "night_nato_target", None)
     if nt and nt in g.seats and getattr(g, "night_nato_correct", False):
         dead.add(nt); reasons[nt] = "ناتویی درست"
@@ -16240,10 +16263,8 @@ async def handle_hanibal_callback(update, ctx):
         _ACT_UID.set(None)          # ↩️ «بازگشت» اکت نیست — نه پنجرهٔ «اکت مجدد»، نه سهم در حساب
         g.night_sel.pop(uid, None)
         store.save()
-        boss = _find_seat_by_role(g, _R_HB_BOSS)
-        dec = getattr(g, "night_decider_seat", None)
         rows = [[InlineKeyboardButton("🔫 شات", callback_data="hb_act_shot")]]
-        if dec == boss and not g.nato_used:
+        if not g.nato_used:
             rows.append([InlineKeyboardButton("🕵️ ناتویی", callback_data="hb_act_nato")])
         await _edit_pm(ctx, uid, mid, f"🌙 شب {g.night_number}\nاکت مافیا را انتخاب کن:",
                        InlineKeyboardMarkup(rows))
@@ -16337,7 +16358,9 @@ async def handle_hanibal_callback(update, ctx):
         store.save()
         tick = "✅" if correct else "❌"
         await _close_pm(ctx, uid, mid, f"🕵️ ناتویی روی {s}. {g.seats[s][1]} ثبت شد.")
-        await _night_report(ctx, g, f"🕵️ رئیس → ناتویی {s}. "
+        _nd = getattr(g, "night_decider_seat", None)
+        _nr = (g.assigned_roles or {}).get(_nd, "مافیا") if _nd in g.seats else "مافیا"
+        await _night_report(ctx, g, f"🕵️ {escape(str(_nr), quote=False)} → ناتویی {s}. "
                                     f"{escape(g.seats[s][1], quote=False)} | حدس: {guess} {tick}")
         await _hb_check_open_citizens(ctx, chat_id, g)
         return
@@ -16370,6 +16393,17 @@ async def handle_hanibal_callback(update, ctx):
         store.save()
         await _close_pm(ctx, uid, mid, "🚫 امشب سیو ندادی — شبِ بعد ۲ سیو داری.")
         await _night_report(ctx, g, "💉 دکتر → سیو نداد (شبِ بعد ۲ سیو)")
+        await _hb_check_open_avenger(ctx, chat_id, g)
+        return
+
+    if data == "hb_doc_rest":
+        # 🕵️ شبِ ناتویی: دکتر قابلیتِ ۲ سیو را برای بعد نگه داشت
+        g.night_doc_saved = []
+        g.night_doc_sel.pop(uid, None)
+        g.night_done.add("doctor")
+        store.save()
+        await _close_pm(ctx, uid, mid, "🕵️ امشب سیو نداری — قابلیتِ «شبِ بعد ۲ سیو» برایت ماند.")
+        await _night_report(ctx, g, "💉 دکتر → شبِ ناتویی؛ سیو ندارد (قابلیتِ ۲ سیو را نگه داشت)")
         await _hb_check_open_avenger(ctx, chat_id, g)
         return
 
@@ -21866,6 +21900,8 @@ async def _pass_shot_to_next_mafia(ctx, g, ks):
     try:
         if getattr(g, "night_shot_target", None) or getattr(g, "night_don_act", None):
             return   # اکتِ مافیا قبلاً ثبت شده
+        if _is_hanibal_scenario(g) and getattr(g, "night_nato_target", None) is not None:
+            return   # 🕵️ هانیبال: اکتِ امشب ناتویی بوده و ثبت شده
         key = _mafia_decider_key(g)
         if not key or getattr(g, key, None) != ks:
             return   # ⚠️ این نفر تصمیم‌گیرندهٔ مافیا نبود (مثلاً هکر) → چیزی معطل نیست
@@ -21898,14 +21934,19 @@ async def _pass_shot_to_next_mafia(ctx, g, ks):
                 rows.append([InlineKeyboardButton("🪶 پر بوف", callback_data="sh_act_boof")])
             kb = InlineKeyboardMarkup(rows)
             text = f"{head}\nاکت تیم اهریمن را انتخاب کن:"
+        elif _is_hanibal_scenario(g):
+            # 🩸 هانیبال: ناتویی هم مثلِ شات به نفرِ بعد می‌رسد
+            rows = [[InlineKeyboardButton("🔫 شات", callback_data="hb_act_shot")]]
+            if not g.nato_used:
+                rows.append([InlineKeyboardButton("🕵️ ناتویی", callback_data="hb_act_nato")])
+            kb = InlineKeyboardMarkup(rows)
+            text = f"{head}\nاکت مافیا را انتخاب کن:"
         else:
             prefix, confirm = {
                 "bzp_decider_seat": ("bzp_shot_", "bzp_shot_confirm"),
                 "tk_decider_seat":  ("tk_st_", "tk_st_confirm"),
                 "kp_decider_seat":  ("kp_st_", "kp_st_confirm"),
             }.get(key, ("night_shot_", "night_shot_confirm"))
-            if _is_hanibal_scenario(g):
-                prefix, confirm = "hb_st_", "hb_st_ok"
             kb = _kb_night_seats(list(_alive_seats(g)), g, prefix, confirm_cb=confirm)
             text = f"{head} — هدف را انتخاب کن:"
 
