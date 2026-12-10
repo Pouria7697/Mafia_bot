@@ -1273,6 +1273,7 @@ def clear_player_medals(uid):
             return None
         p["medals"] = {}
         p["medals_all"] = {}
+        p["gold_ct"] = 0      # 🥇🥇 طلای پاک‌شده برای جایزهٔ «دو طلا» هم دیگر حساب نمی‌شود
         stats[key] = p
         if not save_player_stats(stats):
             return False
