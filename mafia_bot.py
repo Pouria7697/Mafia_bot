@@ -1252,6 +1252,37 @@ def medal_tag(uid) -> str:
     return f" {b}" if b else ""
 
 
+def _has_medals(p) -> bool:
+    """🎖 آیا این ردیفِ آمار مدالی دارد (مدال‌های کنارِ اسم یا مدال‌های کلِ دوران)؟"""
+    if not isinstance(p, dict):
+        return False
+    return bool(_medal_badges_full(p) or _medal_badges_full({"medals": p.get("medals_all") or {}}))
+
+
+def clear_player_medals(uid):
+    """🗑 پاک کردنِ همهٔ مدال‌های فصل‌های یک بازیکن — به درخواستِ خودش.
+    True = پاک شد | None = مدالی نداشت | False = خواندن/نوشتنِ گیست نشد.
+    (تاریخچهٔ فصل‌ها در medals.json دست نمی‌خورد — شمارهٔ فصل از روی آن است.)"""
+    try:
+        stats = load_player_stats()
+        if stats is None:
+            return False
+        key = str(uid)
+        p = stats.get(key)
+        if not _has_medals(p):
+            return None
+        p["medals"] = {}
+        p["medals_all"] = {}
+        stats[key] = p
+        if not save_player_stats(stats):
+            return False
+        _MEDAL_CACHE["map"].pop(key, None)    # 🎖 نشان همین حالا از کنارِ اسم برود
+        return True
+    except Exception as e:
+        print("❌ clear_player_medals:", e)
+        return False
+
+
 def _season_check_and_reset(stats: dict, date_str=None) -> str | None:
     """اگر امتیازِ نفرِ اول به سقف رسید: مدالِ ۳ نفر اول + ثبت در تاریخچه + صفر کردنِ همه.
     متنِ اعلانِ گروه را برمی‌گرداند (یا None)."""
@@ -28260,6 +28291,8 @@ def _pm_keyboard(uid=None):
        • one_time_keyboard=True → بعد از هر استفاده خودش جمع می‌شود و کیبوردِ
          تایپِ عادی می‌آید؛ هر وقت خواست با همان چهارخانه دوباره بازش می‌کند."""
     rows = [["📊 آمار من", "👑 آمار کل"], ["🏆 آمار هفتگی", "🎮 بازی من"]]
+    if uid is not None and _MEDAL_CACHE["map"].get(str(uid)):
+        rows.append(["🗑 حذف مدال"])     # 🎖 فقط کسی که مدال دارد
     if _is_full_admin(uid):
         rows.append(["🛠 پنل مدیریت"])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, one_time_keyboard=True,
@@ -28283,6 +28316,28 @@ async def handle_pm_buttons(update, ctx):
     if data == "pmb_admin":
         if _is_full_admin(uid):
             await open_admin_panel(ctx, uid)
+        return
+    # 🗑 حذفِ مدال — تأیید/لغو
+    if data == "pmb_medal_no":
+        try:
+            await q.edit_message_text("👌 باشه — مدال‌هایت سرِ جایشان ماندند.")
+        except Exception:
+            pass
+        return
+    if data == "pmb_medal_yes":
+        res = await asyncio.to_thread(clear_player_medals, uid)
+        if res is False:
+            try:
+                await q.edit_message_text("⚠️ الان نشد مدال‌ها پاک شوند — چند لحظه بعد دوباره امتحان کن.")
+            except Exception:
+                pass
+            return
+        try:
+            await q.edit_message_text("🗑 همهٔ مدال‌هایت پاک شد." if res
+                                      else "🎖 مدالی برای پاک کردن نداری.")
+        except Exception:
+            pass
+        await _send("✅ از این به بعد کنارِ اسمت مدالی نمی‌آید.", reply_markup=_pm_keyboard(uid))
         return
     if data == "pmb_me":
         p = (load_player_stats() or {}).get(str(uid))
@@ -28308,6 +28363,10 @@ async def handle_pm_buttons(update, ctx):
 
 async def start_welcome(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """پیام خوش‌آمد برای کسانی که بات را استارت می‌کنند (پیوی)."""
+    try:
+        await asyncio.to_thread(ensure_medal_cache)   # 🎖 برای دکمهٔ «حذف مدال»
+    except Exception:
+        pass
     try:
         await update.message.reply_text(
             "سلام! 🎭 به بات مافیا خوش آمدید.\n\n"
@@ -28889,12 +28948,36 @@ async def handle_stats_pm(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # 🔓 با اولین استفاده، کیبوردِ تازه (جمع‌شونده) جای هر کیبوردِ چسبانِ قدیمی
     #    می‌نشیند — این کسانی را که هنوز گیرِ نسخهٔ قدیمی‌اند آزاد می‌کند.
     _first = [True]
+    try:
+        await asyncio.to_thread(ensure_medal_cache)   # 🎖 کیبورد بداند «حذف مدال» بیاید یا نه
+    except Exception:
+        pass
 
     async def _rep(t, **kw):
         if _first[0]:
             kw.setdefault("reply_markup", _pm_keyboard(uid))
             _first[0] = False
         return await msg.reply_text(t, **kw)
+
+    # 🗑 حذفِ مدال — اول تأیید
+    if text.endswith("حذف مدال"):
+        stats = await asyncio.to_thread(load_player_stats)
+        if stats is None:
+            await _rep("⚠️ الان نشد آمار خوانده شود — چند لحظه بعد دوباره امتحان کن.")
+            return
+        p = stats.get(str(uid))
+        if not _has_medals(p):
+            _MEDAL_CACHE["map"].pop(str(uid), None)
+            await _rep("🎖 مدالی برای پاک کردن نداری.")
+            return
+        _b = _medal_badges_full(p) or _medal_badges_full({"medals": p.get("medals_all") or {}})
+        await msg.reply_text(
+            f"⚠️ مطمئنی می‌خواهی تمامِ مدال‌هایت ({_b}) پاک شود؟\n"
+            "این کار برگشت ندارد.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ بله، پاک کن", callback_data="pmb_medal_yes"),
+                InlineKeyboardButton("❌ نه", callback_data="pmb_medal_no")]]))
+        return
 
     # دکمه‌های کیبورد ایموجی دارند («📊 آمار من») → تطبیقِ پسوندی
     if text.endswith("آمار من"):
@@ -31126,7 +31209,7 @@ async def main():
         MessageHandler(
             filters.ChatType.PRIVATE & filters.TEXT
             & filters.Regex(
-                r"^\s*(?:\S+\s+)?(آمار من|آمار کل|آمار هفتگی|بازی من|پنل مدیریت)\s*$"),
+                r"^\s*(?:\S+\s+)?(آمار من|آمار کل|آمار هفتگی|بازی من|پنل مدیریت|حذف مدال)\s*$"),
             handle_stats_pm
         )
     )
