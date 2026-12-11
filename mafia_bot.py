@@ -7643,6 +7643,388 @@ def scenario_roles_text(g) -> str | None:
     return "\n".join(lines)
 
 
+# ─────── 🪑 لیستِ دایره‌ای: عکسِ میزِ گرد ───────────────────────────────
+# صندلی‌ها دورِ یک میز چیده می‌شوند؛ وضعیت فقط با رنگ و علامت (بدونِ نوشته):
+#   سبز = زنده/ثبت‌نام‌شده | قرمز + خط = خط‌خورده | ✕ = کیک | نقطهٔ قرمز = هر اخطار | صندلی = خالی
+# اگر Pillow/فونت/کتابخانه‌های فارسی نباشند، همان لیستِ متنیِ قدیمی نشان داده می‌شود.
+_SEAT_IMG: dict = {"ok": None, "fonts": {}, "glyph": {}}
+_SEAT_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+_SEAT_CAPTION_MAX = 1024     # سقفِ کپشنِ عکس در تلگرام
+
+# 🎨 رنگ‌ها
+_SC_BG = (247, 244, 237)
+_SC_TABLE = (232, 225, 208)
+_SC_TABLE_RING = (201, 189, 158)
+_SC_TEXT = (44, 44, 42)
+_SC_MUTED = (128, 126, 120)
+_SC_GREEN = ((225, 240, 212), (78, 140, 43), (39, 80, 10))      # پُر، حلقه، عدد
+_SC_RED = ((249, 220, 220), (196, 64, 64), (121, 31, 31))
+_SC_EMPTY = (166, 160, 150)
+_SC_DOT = (214, 62, 62)
+_SC_MEDAL = {"🥇": ((236, 190, 60), (176, 128, 20)),
+             "🥈": ((200, 204, 210), (130, 134, 142)),
+             "🥉": ((210, 140, 80), (150, 88, 38))}
+
+
+def _seat_img_libs() -> bool:
+    """آیا ساختنِ عکسِ میز ممکن است؟ (یک‌بار بررسی می‌شود)"""
+    if _SEAT_IMG["ok"] is None:
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            import arabic_reshaper
+            from bidi.algorithm import get_display
+            for _f in ("Vazirmatn-Regular.ttf", "Vazirmatn-Bold.ttf"):
+                if not os.path.exists(os.path.join(_SEAT_FONT_DIR, _f)):
+                    raise FileNotFoundError(_f)
+            _SEAT_IMG.update(Image=Image, ImageDraw=ImageDraw, ImageFont=ImageFont,
+                             reshape=arabic_reshaper.reshape, bidi=get_display, ok=True)
+        except Exception as e:
+            print("⚠️ round-table seating image disabled:", e)
+            _SEAT_IMG["ok"] = False
+    return bool(_SEAT_IMG["ok"])
+
+
+def _seat_font(size: int, bold: bool = False):
+    k = (int(size), bool(bold))
+    f = _SEAT_IMG["fonts"].get(k)
+    if f is None:
+        name = "Vazirmatn-Bold.ttf" if bold else "Vazirmatn-Regular.ttf"
+        f = _SEAT_IMG["ImageFont"].truetype(os.path.join(_SEAT_FONT_DIR, name), int(size),
+                                            layout_engine=_SEAT_IMG["ImageFont"].Layout.BASIC)
+        _SEAT_IMG["fonts"][k] = f
+    return f
+
+
+def _seat_has_glyph(ch: str) -> bool:
+    """حرفی که فونت ندارد (اموجی، خط‌های دیگر) به‌جای مربعِ خالی حذف شود."""
+    r = _SEAT_IMG["glyph"].get(ch)
+    if r is None:
+        f = _seat_font(40)
+        try:
+            if "_notdef" not in _SEAT_IMG:
+                _m = f.getmask("\U0010FFFD")
+                _SEAT_IMG["_notdef"] = (_m.size, bytes(_m))
+            m = f.getmask(ch)
+            r = (m.size, bytes(m)) != _SEAT_IMG["_notdef"]
+        except Exception:
+            r = False
+        _SEAT_IMG["glyph"][ch] = r
+    return r
+
+
+def _seat_clean(s) -> str:
+    """فقط حرف/عدد/علامت‌هایی که فونت دارد (اموجی و نمادها حذف)."""
+    import unicodedata
+    out = []
+    for ch in str(s or ""):
+        if ch == "‌":                      # نیم‌فاصله
+            out.append(ch)
+            continue
+        cat = unicodedata.category(ch)
+        if cat[0] not in "LMNPZ" or cat in ("Zl", "Zp") or "︀" <= ch <= "️":
+            continue
+        if ch != " " and not _seat_has_glyph(ch):
+            continue
+        out.append(ch)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
+
+
+def _seat_vis(s: str) -> str:
+    """متنِ فارسی → شکلِ قابل‌رسم (حروفِ چسبیده + راست‌به‌چپ)."""
+    try:
+        return _SEAT_IMG["bidi"](_SEAT_IMG["reshape"](s))
+    except Exception:
+        return s
+
+
+def _seat_fit(s: str, font, maxw: float) -> str:
+    """اگر اسم جا نشد، از آخر کوتاهش کن و «…» بگذار."""
+    v = _seat_vis(s)
+    if font.getlength(v) <= maxw:
+        return v
+    t = s
+    while len(t) > 1:
+        t = t[:-1].rstrip()
+        v = _seat_vis(t + "…")
+        if font.getlength(v) <= maxw:
+            return v
+    return _seat_vis(t)
+
+
+def _fa_num(n) -> str:
+    return str(n).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+def _seat_img_state(g, event_num) -> dict:
+    """📸 هرچه در عکس کشیده می‌شود — فقط داده‌های ساده (برای مقایسه و بازسازی)."""
+    started = getattr(g, "phase", "idle") != "idle"
+    striked = set(getattr(g, "striked", None) or set())
+    kicked = set(getattr(g, "score_kicked", None) or set())
+    warns = getattr(g, "warnings", None)
+    warns = warns if isinstance(warns, dict) else {}
+    seats = []
+    for i in range(1, int(g.max_seats or 0) + 1):
+        if i in (g.seats or {}):
+            uid, name = g.seats[i]
+            try:
+                wn = max(0, int(warns.get(i, 0) or 0))
+            except Exception:
+                wn = 0
+            st = "dead" if (started and i in striked) else "alive"
+            seats.append({"i": i, "name": str(name or ""), "st": st,
+                          "kick": bool(started and i in striked and i in kicked),
+                          "warn": wn, "medals": _MEDAL_CACHE["map"].get(str(uid), "")})
+        else:
+            seats.append({"i": i, "name": None, "st": "empty", "kick": False, "warn": 0, "medals": ""})
+    return {"started": started, "god": str(getattr(g, "god_name", None) or ""),
+            "event": event_num, "scenario": (g.scenario.name if getattr(g, "scenario", None) else ""),
+            "seats": seats}
+
+
+def _seat_img_key(state: dict) -> str:
+    return json.dumps(state, ensure_ascii=False, sort_keys=True)
+
+
+def _draw_chair(d, cx, cy, s, color):
+    """🪑 صندلیِ ساده (پشتی + نشیمن + پایه‌ها)، دورِ نقطهٔ (cx, cy) با اندازهٔ s."""
+    w = s * 0.62
+    lw = max(2, int(s * 0.09))
+    x0, x1 = cx - w / 2, cx + w / 2
+    top, seat_y, bot = cy - s * 0.5, cy + s * 0.05, cy + s * 0.5
+    d.rounded_rectangle([x0, top, x1, seat_y - lw], radius=s * 0.1, outline=color, width=lw)
+    d.rectangle([x0 - s * 0.06, seat_y - lw / 2, x1 + s * 0.06, seat_y + lw], fill=color)
+    d.line([x0, seat_y, x0, bot], fill=color, width=lw)
+    d.line([x1, seat_y, x1, bot], fill=color, width=lw)
+
+
+def _draw_x(d, cx, cy, r, color, width):
+    d.line([cx - r, cy - r, cx + r, cy + r], fill=color, width=width)
+    d.line([cx - r, cy + r, cx + r, cy - r], fill=color, width=width)
+
+
+def _draw_crown(d, cx, cy, s, color):
+    w, h = s * 1.3, s * 0.85
+    x0, y1 = cx - w / 2, cy + h / 2
+    pts = [(x0, y1), (x0, cy - h * 0.15), (cx - w * 0.25, cy + h * 0.1), (cx, cy - h / 2),
+           (cx + w * 0.25, cy + h * 0.1), (cx + w / 2, cy - h * 0.15), (cx + w / 2, y1)]
+    d.polygon(pts, fill=color)
+
+
+def render_seat_image(state: dict) -> bytes:
+    """🖼 عکسِ PNGِ میزِ گرد از روی _seat_img_state."""
+    import io, math
+    Image, ImageDraw = _SEAT_IMG["Image"], _SEAT_IMG["ImageDraw"]
+    S = 2                                   # دو برابر بکش، بعد کوچک کن (لبه‌های نرم)
+    W, H = 1280, 960
+    im = Image.new("RGB", (W * S, H * S), _SC_BG)
+    d = ImageDraw.Draw(im)
+    seats = state.get("seats") or []
+    n = max(1, len(seats))
+    started = bool(state.get("started"))
+
+    if n <= 12:
+        r, fs_name, fs_num = 31, 24, 26
+    elif n <= 16:
+        r, fs_name, fs_num = 28, 22, 24
+    else:
+        r, fs_name, fs_num = 24, 19, 21
+    cx, cy = W / 2, 470
+    ax, ay = 505, 338                      # بیضیِ صندلی‌ها
+    tx, ty = 330, 214                      # بیضیِ میز
+    name_w = min(190, 2 * math.pi * math.sqrt((ax * ax + ay * ay) / 2) / n - 14)
+
+    # میز
+    d.ellipse([(cx - tx) * S, (cy - ty) * S, (cx + tx) * S, (cy + ty) * S],
+              fill=_SC_TABLE, outline=_SC_TABLE_RING, width=3 * S)
+
+    # وسطِ میز: رویداد و سناریو + شمارش
+    f_c1, f_c2 = _seat_font(30 * S, True), _seat_font(24 * S)
+    head = f"رویداد {_fa_num(state.get('event') or 1)}"
+    sc = _seat_clean(state.get("scenario") or "")
+    if sc:
+        head += f" — {sc}"
+    filled = [s for s in seats if s["st"] != "empty"]
+    if started:
+        alive = sum(1 for s in filled if s["st"] == "alive")
+        sub = f"{_fa_num(alive)} زنده  |  {_fa_num(len(filled) - alive)} خارج"
+    else:
+        sub = f"{_fa_num(len(filled))} از {_fa_num(len(seats))} نفر"
+    d.text((cx * S, (cy - 20) * S), _seat_fit(head, f_c1, (2 * tx - 60) * S),
+           font=f_c1, fill=_SC_TEXT, anchor="mm")
+    d.text((cx * S, (cy + 26) * S), _seat_vis(sub), font=f_c2, fill=_SC_MUTED, anchor="mm")
+
+    # راوی بالای میز
+    f_god = _seat_font(24 * S, True)
+    god = _seat_clean(state.get("god") or "") or "؟"
+    gtxt = _seat_fit(f"راوی: {god}", f_god, 360 * S)
+    gw = f_god.getlength(gtxt)
+    gy = 44
+    _draw_crown(d, cx * S + gw / 2 + 22 * S, gy * S, 20 * S, (196, 150, 40))
+    d.text((cx * S - 8 * S, gy * S), gtxt, font=f_god, fill=_SC_TEXT, anchor="mm")
+
+    f_name, f_num = _seat_font(fs_name * S), _seat_font(fs_num * S, True)
+    for k, s in enumerate(seats):
+        ang = -math.pi / 2 + (k + 0.5) * 2 * math.pi / n     # ساعتگرد؛ ۱ سمتِ راستِ راوی
+        x, y = cx + ax * math.cos(ang), cy + ay * math.sin(ang)
+        X, Y, R = x * S, y * S, r * S
+        if s["st"] == "empty":
+            # دایرهٔ خط‌چین + صندلی
+            steps = 24
+            for j in range(steps):
+                if j % 2:
+                    continue
+                a0 = 360 * j / steps
+                d.arc([X - R, Y - R, X + R, Y + R], a0, a0 + 360 / steps,
+                      fill=_SC_EMPTY, width=2 * S)
+            _draw_chair(d, X, Y, R * 1.05, _SC_EMPTY)
+            d.text((X, Y + R + 18 * S), _seat_vis(f"{s['i']} خالی"),
+                   font=f_name, fill=_SC_MUTED, anchor="mm")
+            continue
+
+        fill, ring, numc = _SC_GREEN if s["st"] == "alive" else _SC_RED
+        d.ellipse([X - R, Y - R, X + R, Y + R], fill=fill, outline=ring, width=3 * S)
+        d.text((X, Y + 1 * S), str(s["i"]), font=f_num, fill=numc, anchor="mm")
+        if s.get("kick"):
+            kr = 11 * S
+            kx, ky = X + R * 0.78, Y - R * 0.78
+            d.ellipse([kx - kr, ky - kr, kx + kr, ky + kr], fill=_SC_DOT, outline=_SC_BG, width=2 * S)
+            _draw_x(d, kx, ky, kr * 0.45, (255, 255, 255), 3 * S)
+
+        # اسم (+ مدال‌ها سمتِ چپِ اسم، مثلِ لیستِ متنی)
+        medals = [m for m in str(s.get("medals") or "") if m in _SC_MEDAL][:5]
+        md, mg = 15 * S, 4 * S
+        mw = (len(medals) * (md + mg)) if medals else 0
+        nm = _seat_clean(s.get("name")) or "؟"
+        vis = _seat_fit(nm, f_name, name_w * S - mw)
+        tw = f_name.getlength(vis)
+        ny = Y + R + 18 * S
+        left = X - (tw + mw) / 2
+        dead = s["st"] != "alive"
+        d.text((left + mw + tw / 2, ny), vis, font=f_name,
+               fill=_SC_MUTED if dead else _SC_TEXT, anchor="mm")
+        if dead:
+            d.line([left + mw - 3 * S, ny + 1 * S, left + mw + tw + 3 * S, ny + 1 * S],
+                   fill=_SC_MUTED, width=2 * S)
+        for j, m in enumerate(medals):
+            mc, mr = _SC_MEDAL[m]
+            mx = left + j * (md + mg) + md / 2
+            d.ellipse([mx - md / 2, ny - md / 2, mx + md / 2, ny + md / 2], fill=mc, outline=mr, width=2 * S)
+
+        # اخطارها: هر اخطار یک نقطهٔ قرمز زیرِ اسم
+        wn = min(int(s.get("warn") or 0), 6)
+        if wn:
+            dr, dg = 5 * S, 14 * S
+            dy = ny + (fs_name * 0.5 + 10) * S
+            x0 = X - (wn - 1) * dg / 2
+            for j in range(wn):
+                d.ellipse([x0 + j * dg - dr, dy - dr, x0 + j * dg + dr, dy + dr], fill=_SC_DOT)
+
+    # راهنما (پایینِ عکس)
+    f_lg = _seat_font(20 * S)
+    items = [("alive", "ثبت‌نام‌شده" if not started else "زنده")]
+    if started:
+        items += [("dead", "خط خورده"), ("kick", "کیک")]
+    items += [("warn", "اخطار"), ("empty", "صندلیِ خالی")]
+    widths = [f_lg.getlength(_seat_vis(t)) + 34 * S for _, t in items]
+    gap = 36 * S
+    total = sum(widths) + gap * (len(items) - 1)
+    x = (W * S + total) / 2                 # راست‌به‌چپ
+    ly = (H - 30) * S
+    for (kind, t), w in zip(items, widths):
+        ix = x - 10 * S
+        if kind in ("alive", "dead"):
+            fill, ring, _ = _SC_GREEN if kind == "alive" else _SC_RED
+            d.ellipse([ix - 9 * S, ly - 9 * S, ix + 9 * S, ly + 9 * S], fill=fill, outline=ring, width=2 * S)
+        elif kind == "kick":
+            d.ellipse([ix - 9 * S, ly - 9 * S, ix + 9 * S, ly + 9 * S], fill=_SC_DOT)
+            _draw_x(d, ix, ly, 4 * S, (255, 255, 255), 2 * S)
+        elif kind == "warn":
+            d.ellipse([ix - 5 * S, ly - 5 * S, ix + 5 * S, ly + 5 * S], fill=_SC_DOT)
+        else:
+            _draw_chair(d, ix, ly, 20 * S, _SC_EMPTY)
+        d.text((x - 26 * S, ly), _seat_vis(t), font=f_lg, fill=_SC_MUTED, anchor="rm")
+        x -= w + gap
+
+    im = im.resize((W, H), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+async def _publish_seating_photo(ctx, chat_id: int, g, caption: str, kb, state: dict) -> bool:
+    """🪑 فرستادن/ویرایشِ لیست به‌صورتِ عکسِ میزِ گرد.
+    عکس فقط وقتی دوباره کشیده می‌شود که چیزی در آن عوض شده باشد؛ وگرنه فقط کپشن/دکمه‌ها.
+    False = نشد → همان لیستِ متنی فرستاده شود."""
+    from telegram import InputMediaPhoto
+    key = _seat_img_key(state)
+    cur = g.last_seating_msg_id
+    prev = getattr(g, "seating_img", None)
+    is_photo = bool(cur and isinstance(prev, (tuple, list)) and len(prev) == 2 and prev[0] == cur)
+    try:
+        if is_photo and prev[1] == key:
+            try:
+                await _retry(ctx.bot.edit_message_caption(
+                    chat_id=chat_id, message_id=cur, caption=caption,
+                    parse_mode="HTML", reply_markup=kb))
+            except BadRequest as e:
+                if "not modified" not in str(e).lower():
+                    raise
+                try:
+                    await _retry(ctx.bot.edit_message_reply_markup(
+                        chat_id=chat_id, message_id=cur, reply_markup=kb))
+                except BadRequest as e2:
+                    if "not modified" not in str(e2).lower():
+                        raise
+            return True
+        if is_photo:
+            png = await asyncio.to_thread(render_seat_image, state)
+            await _retry(ctx.bot.edit_message_media(
+                chat_id=chat_id, message_id=cur,
+                media=InputMediaPhoto(png, caption=caption, parse_mode="HTML"),
+                reply_markup=kb))
+            g.seating_img = (cur, key)
+            return True
+    except (TimedOut, RetryAfter):
+        return True          # خطای گذرا – پیام جدید نفرست
+    except BadRequest as e:
+        if "not modified" in str(e).lower():
+            return True
+        print("⚠️ seating photo edit:", e)   # پیام پاک شده/قابلِ ویرایش نیست → پیامِ تازه
+    except Exception as e:
+        print("⚠️ seating photo edit:", e)
+
+    # 🆕 پیامِ تازه: بارِ اول، یا جایگزینِ لیستِ متنیِ قبلی / پیامِ ازدست‌رفته
+    try:
+        png = await asyncio.to_thread(render_seat_image, state)
+        msg = await _retry(ctx.bot.send_photo(
+            chat_id, photo=png, caption=caption, parse_mode="HTML", reply_markup=kb))
+    except (TimedOut, RetryAfter):
+        return True
+    except Exception as e:
+        print("⚠️ seating photo send:", e)
+        return False
+    g.last_seating_msg_id = msg.message_id
+    g.seating_img = (msg.message_id, key)
+    if chat_id < 0:
+        try:
+            await _retry(ctx.bot.pin_chat_message(chat_id, msg.message_id, disable_notification=True))
+        except Exception:
+            pass
+    if cur and cur != msg.message_id:
+        try:
+            await ctx.bot.delete_message(chat_id, cur)
+        except Exception:
+            pass
+    return True
+
+
+def _seat_caption_len(html_text: str) -> int:
+    """طولِ کپشن همان‌طور که تلگرام می‌شمارد (بعد از حذفِ تگ‌ها)."""
+    from html import unescape
+    t = unescape(re.sub(r"<[^>]+>", "", html_text))
+    return len(t.encode("utf-16-le")) // 2
+
+
 # ─────── تابع اصلاح‌ شده ───────────────────────────────────
 async def publish_seating(
     ctx,
@@ -7713,6 +8095,7 @@ async def publish_seating(
         if g.scenario:
             lines.append(f"{cr}📜 <b>سناریو:</b> {g.scenario.name} | 👥 {sum(g.scenario.roles.values())} نفر")
 
+        _head_n = len(lines)          # 🪑 تا اینجا = سربرگِ کپشنِ عکسِ میز
         lines.append(f"\n\n{cr}📂 <b>بازیکنان:</b>\n")
 
         # لیست صندلی‌ها
@@ -7749,6 +8132,7 @@ async def publish_seating(
                 # صندلی خالی
                 line = f"⬜{i} /{i}" if game_started else f"♚{i} ⬜ /{i}"
             lines.append(line)
+        _seats_end = len(lines)
 
         # استعلام وضعیت
         if g.status_counts.get("citizen", 0) > 0 or g.status_counts.get("mafia", 0) > 0:
@@ -7761,6 +8145,30 @@ async def publish_seating(
             lines.append(f"ℹ️ <i>{g.ui_hint}</i>")
 
         text = "\n".join(lines)
+
+        # 🪑 لیستِ دایره‌ای: اسم‌ها در عکسِ میزِ گرد؛ زیرِ عکس سربرگ + صندلی‌های خالی
+        #    (اگر عکس ممکن نبود، همان لیستِ متنیِ بالا)
+        img_state, caption = None, None
+        if _seat_img_libs():
+            try:
+                _empty = [i for i in range(1, g.max_seats + 1) if i not in g.seats]
+                if _empty:
+                    _mid = [f"\n{cr}🪑 <b>صندلی‌های خالی:</b> " + " ".join(f"/{i}" for i in _empty)]
+                elif not game_started:
+                    _mid = [f"\n{cr}✅ <b>همهٔ صندلی‌ها پر است.</b>"]
+                else:
+                    _mid = []
+                _tail = lines[_seats_end:]
+                caption = "\n".join(lines[:_head_n] + _mid + _tail)
+                if _seat_caption_len(caption) > _SEAT_CAPTION_MAX:
+                    # ℹ️ راهنما جا نشد → بدونِ راهنما؛ باز هم نشد → لیستِ متنی
+                    _tail = [t for t in _tail if not t.startswith("ℹ️")]
+                    caption = "\n".join(lines[:_head_n] + _mid + _tail)
+                if _seat_caption_len(caption) <= _SEAT_CAPTION_MAX:
+                    img_state = _seat_img_state(g, event_num)
+            except Exception as e:
+                print("⚠️ seating image state:", e)
+                img_state = None
 
         # انتخاب کیبورد
         if custom_kb is not None:
@@ -7790,13 +8198,20 @@ async def publish_seating(
             g.last_snapshot = {
                 "text": text,
                 "kb": kb.to_dict(),  # کیبورد رو به dict ذخیره می‌کنیم
+                "caption": caption if img_state is not None else None,   # 🪑 عکسِ میز
+                "img": img_state,
             }
             store.save()
         except Exception as e:
             print("⚠️ snapshot save error:", e)
+        # 🪑 عکسِ میزِ گرد (اگر نشد → پایین همان لیستِ متنی)
+        _sent_as_photo = (img_state is not None
+                          and await _publish_seating_photo(ctx, chat_id, g, caption, kb, img_state))
         # پیام لیست
         try:
-            if g.last_seating_msg_id:
+            if _sent_as_photo:
+                pass
+            elif g.last_seating_msg_id:
                 try:
                     await _retry(ctx.bot.edit_message_text(
                         chat_id=chat_id,
@@ -30872,13 +31287,26 @@ async def cmd_lists(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             pass   # قبلاً پاک شده یا قابلِ حذف نیست → عادی ادامه بده
         g.last_seating_msg_id = None
 
-    # 📜 ارسال لیست بازیابی‌شده
-    msg = await ctx.bot.send_message(
-        chat.id,
-        g.last_snapshot["text"],
-        parse_mode="HTML",
-        reply_markup=kb
-    )
+    # 📜 ارسال لیست بازیابی‌شده (🪑 اگر عکسِ میز بود، دوباره همان عکس)
+    msg = None
+    _img = g.last_snapshot.get("img") if isinstance(g.last_snapshot, dict) else None
+    _cap = g.last_snapshot.get("caption") if isinstance(g.last_snapshot, dict) else None
+    if _img and _cap and _seat_img_libs():
+        try:
+            _png = await asyncio.to_thread(render_seat_image, _img)
+            msg = await ctx.bot.send_photo(chat.id, photo=_png, caption=_cap,
+                                           parse_mode="HTML", reply_markup=kb)
+            g.seating_img = (msg.message_id, _seat_img_key(_img))
+        except Exception as e:
+            print("⚠️ lists photo:", e)
+            msg = None
+    if msg is None:
+        msg = await ctx.bot.send_message(
+            chat.id,
+            g.last_snapshot["text"],
+            parse_mode="HTML",
+            reply_markup=kb
+        )
 
     # ✅ به‌روزرسانی آیدی پیام فعال
     g.last_seating_msg_id = msg.message_id
