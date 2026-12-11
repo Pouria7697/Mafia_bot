@@ -3847,6 +3847,25 @@ def _tourn_flagged(chat_id) -> bool:
     return bool((store.group_stats.get(chat_id) or {}).get("tourn"))
 
 
+def _list_photo_on(chat_id) -> bool:
+    """🖼 لیستِ این گروه عکسِ میزِ گرد باشد؟ (پیش‌فرض: نه — همان لیستِ خطی، برای نتِ ضعیف)"""
+    return bool((store.group_stats.get(chat_id) or {}).get("list_photo"))
+
+
+def _list_photo_set(chat_id, on: bool):
+    try:
+        store.group_stats.setdefault(chat_id, {"waiting_list": [], "started": [], "ended": []})["list_photo"] = bool(on)
+        store.save()
+    except Exception as e:
+        print("⚠️ list_photo flag:", e)
+
+
+def _list_view_btn(chat_id) -> list:
+    _on = chat_id is not None and _list_photo_on(chat_id)
+    return [InlineKeyboardButton(f"🖼 تغییر نمای لیست (الان: {'عکس' if _on else 'خطی'})",
+                                 callback_data="list_view_toggle")]
+
+
 def _tourn_flag(chat_id, on: bool):
     try:
         store.group_stats.setdefault(chat_id, {"waiting_list": [], "started": [], "ended": []})["tourn"] = bool(on)
@@ -7149,22 +7168,24 @@ def text_seating_keyboard(g: GameState) -> InlineKeyboardMarkup:
 
     return InlineKeyboardMarkup(rows)
 
-def settings_keyboard() -> InlineKeyboardMarkup:
+def settings_keyboard(chat_id=None) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("➕ سناریو جدید", callback_data="add_scenario")],
         [InlineKeyboardButton("📝 تغییر رویداد", callback_data="change_event")],
         [InlineKeyboardButton("📅 تغییر تاریخ", callback_data="change_date")],
         [InlineKeyboardButton("⏰ تغییر ساعت", callback_data="change_time")],
+        _list_view_btn(chat_id),
         [InlineKeyboardButton("⬅️ برگشت", callback_data="back_to_main")]
     ]
     return InlineKeyboardMarkup(rows)
 
 
-def ctl_settings_keyboard() -> InlineKeyboardMarkup:
+def ctl_settings_keyboard(chat_id=None) -> InlineKeyboardMarkup:
     """⚙️ زیرمنویِ تنظیماتِ حینِ بازی (فقط گاد)."""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔁 رندوم مجدد", callback_data="rerandom_roles_confirm")],
         [InlineKeyboardButton("🔄 جایگزینی", callback_data="ctl_sub_open")],
+        _list_view_btn(chat_id),
         [InlineKeyboardButton("↩️ بازگشت", callback_data="ctl_settings_back")],
     ])
 
@@ -8147,9 +8168,10 @@ async def publish_seating(
         text = "\n".join(lines)
 
         # 🪑 لیستِ دایره‌ای: اسم‌ها در عکسِ میزِ گرد؛ زیرِ عکس سربرگ + صندلی‌های خالی
-        #    (اگر عکس ممکن نبود، همان لیستِ متنیِ بالا)
+        #    فقط اگر گاد در تنظیمات «🖼 تغییر نمای لیست» را روی «عکس» گذاشته باشد
+        #    (پیش‌فرض یا اگر عکس ممکن نبود: همان لیستِ متنیِ بالا)
         img_state, caption = None, None
-        if _seat_img_libs():
+        if _list_photo_on(chat_id) and _seat_img_libs():
             try:
                 _empty = [i for i in range(1, g.max_seats + 1) if i not in g.seats]
                 if _empty:
@@ -25030,8 +25052,20 @@ async def callback_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await ctx.bot.edit_message_reply_markup(
             chat_id=chat,
             message_id=g.last_seating_msg_id,
-            reply_markup=settings_keyboard()
+            reply_markup=settings_keyboard(chat)
         )
+        return
+
+    # 🖼 «تغییر نمای لیست»: خطی ⇄ عکسِ میزِ گرد (برای همین گروه، تا دوباره عوض شود)
+    if data == "list_view_toggle":
+        if uid != g.god_id:
+            await safe_q_answer(q, "⛔ فقط گادِ بازی.", show_alert=True)
+            return
+        _on = not _list_photo_on(chat)
+        _list_photo_set(chat, _on)
+        await safe_q_answer(q, "🖼 لیست عکسی شد." if _on else "📝 لیست خطی شد.")
+        _kb = settings_keyboard(chat) if g.phase == "idle" else ctl_settings_keyboard(chat)
+        await publish_seating(ctx, chat, g, mode=_ui_mode(g), custom_kb=_kb)
         return
 
     if data == "back_to_main" and uid == g.god_id:
@@ -25051,7 +25085,7 @@ async def callback_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_q_answer(q)
 
         if data == "ctl_settings":
-            await set_hint_and_kb(ctx, chat, g, None, ctl_settings_keyboard(), mode=CTRL)
+            await set_hint_and_kb(ctx, chat, g, None, ctl_settings_keyboard(chat), mode=CTRL)
             return
 
         if data == "ctl_settings_back":
