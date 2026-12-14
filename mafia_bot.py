@@ -600,6 +600,7 @@ class GameState:
         self.night_don_defuse = getattr(self, "night_don_defuse", False)
         self.night_don_act = getattr(self, "night_don_act", None)     # "shot" / "nato"
         self.night_guide_target = getattr(self, "night_guide_target", None)
+        self.night_guide_opened = getattr(self, "night_guide_opened", False)
         self.night_guide_recipient_inv = getattr(self, "night_guide_recipient_inv", None)
         self.night_nato_correct = getattr(self, "night_nato_correct", False)
         self.night_lawyer_target = getattr(self, "night_lawyer_target", None)
@@ -692,7 +693,8 @@ class GameState:
         self.night_pending_dead = getattr(self, "night_pending_dead", []) or []
         self.night_pending_reasons = getattr(self, "night_pending_reasons", {}) or {}
         self.night_god_notified = getattr(self, "night_god_notified", False)
-        self.night_kick_seat = getattr(self, "night_kick_seat", None)
+        self.night_kick_seats = getattr(self, "night_kick_seats", []) or []   # 👢 کیک‌های امشب (چند نفر)
+        self.night_kick_info = getattr(self, "night_kick_info", {}) or {}     # ↩️ آمارِ قبل از کیک، برای لغو
         self.vote_prev_window = getattr(self, "vote_prev_window", None)
         self.auto_vote_running = getattr(self, "auto_vote_running", False)
         self.maarefe_done = getattr(self, "maarefe_done", False)
@@ -1789,9 +1791,10 @@ def set_blocked(uid, name=None) -> tuple[bool, str]:
     return True, (name or "بازیکن")
 
 
-def record_kick(uid, name=None):
+def record_kick(uid, name=None, info=None):
     """👢 ثبتِ یک کیک. اگر به حدِ نصاب رسید، محرومیتِ نشستن اعمال می‌شود.
-    خروجی: تعدادِ روزهای محرومیت (۰ یعنی هنوز محروم نشده)."""
+    خروجی: تعدادِ روزهای محرومیت (۰ یعنی هنوز محروم نشده).
+    info (دیکشنری): وضعیتِ قبل از کیک در آن نوشته می‌شود تا unrecord_kick بتواند برش گرداند."""
     try:
         stats = load_player_stats()
         if stats is None:
@@ -1801,6 +1804,9 @@ def record_kick(uid, name=None):
         p = stats.get(key) or {"name": name or "بازیکن", "games": 0, "wins": 0}
         if name:
             p["name"] = name
+        if info is not None:
+            info["total"] = int(p.get("kicks_total", 0) or 0)
+            info["streak"] = int(p.get("kick_streak", 0) or 0)
         p["kicks_total"] = int(p.get("kicks_total", 0) or 0) + 1
         streak = int(p.get("kick_streak", 0) or 0) + 1
         banned_days = 0
@@ -1816,6 +1822,8 @@ def record_kick(uid, name=None):
             if data is None:
                 return 0
             seats = data.get("seats") or {}
+            if info is not None:
+                info["banned"], info["old_ban"] = True, seats.get(key)
             seats[key] = {
                 "name": p.get("name", "بازیکن"),
                 "until": datetime.now(timezone.utc).timestamp() + banned_days * 86400,
@@ -1828,6 +1836,39 @@ def record_kick(uid, name=None):
     except Exception as e:
         print("❌ record_kick:", e)
         return 0
+
+
+def unrecord_kick(uid, info) -> bool:
+    """↩️ لغوِ کیک: شمارنده‌ها و محرومیتی که همین کیک آورده بود به قبل برمی‌گردند.
+    False یعنی گیت‌هاب جواب نداد؛ دوباره صدازدنش بی‌خطر است (دوبار کم نمی‌کند)."""
+    try:
+        if "total" not in info:
+            return True                       # کیک اصلاً در آمار ثبت نشده بود
+        key = str(uid)
+        stats = load_player_stats()
+        if stats is None:
+            return False
+        p = stats.get(key)
+        if p and int(p.get("kicks_total", 0) or 0) > info["total"]:
+            p["kicks_total"] = int(p["kicks_total"]) - 1
+            p["kick_streak"] = info["streak"]
+            if not save_player_stats(stats):
+                return False
+        if info.get("banned"):
+            data = load_god_bans()
+            if data is None:
+                return False
+            seats = data.get("seats") or {}
+            if info.get("old_ban"):
+                seats[key] = info["old_ban"]
+            else:
+                seats.pop(key, None)
+            data["seats"] = seats
+            return bool(save_god_bans(data))
+        return True
+    except Exception as e:
+        print("❌ unrecord_kick:", e)
+        return False
 
 
 def god_rating_avg(p: dict):
@@ -3845,25 +3886,6 @@ def _tourn_flagged(chat_id) -> bool:
     """📌 نشانِ «این گروه تورنومنت دارد» در فایلِ محلیِ بات — تا قطعیِ گیست بازیِ تورنومنت را
     بی‌صدا به بازیِ عادی تبدیل نکند."""
     return bool((store.group_stats.get(chat_id) or {}).get("tourn"))
-
-
-def _list_photo_on(chat_id) -> bool:
-    """🖼 لیستِ این گروه عکسِ میزِ گرد باشد؟ (پیش‌فرض: نه — همان لیستِ خطی، برای نتِ ضعیف)"""
-    return bool((store.group_stats.get(chat_id) or {}).get("list_photo"))
-
-
-def _list_photo_set(chat_id, on: bool):
-    try:
-        store.group_stats.setdefault(chat_id, {"waiting_list": [], "started": [], "ended": []})["list_photo"] = bool(on)
-        store.save()
-    except Exception as e:
-        print("⚠️ list_photo flag:", e)
-
-
-def _list_view_btn(chat_id) -> list:
-    _on = chat_id is not None and _list_photo_on(chat_id)
-    return [InlineKeyboardButton(f"🖼 تغییر نمای لیست (الان: {'عکس' if _on else 'خطی'})",
-                                 callback_data="list_view_toggle")]
 
 
 def _tourn_flag(chat_id, on: bool):
@@ -7168,24 +7190,22 @@ def text_seating_keyboard(g: GameState) -> InlineKeyboardMarkup:
 
     return InlineKeyboardMarkup(rows)
 
-def settings_keyboard(chat_id=None) -> InlineKeyboardMarkup:
+def settings_keyboard() -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("➕ سناریو جدید", callback_data="add_scenario")],
         [InlineKeyboardButton("📝 تغییر رویداد", callback_data="change_event")],
         [InlineKeyboardButton("📅 تغییر تاریخ", callback_data="change_date")],
         [InlineKeyboardButton("⏰ تغییر ساعت", callback_data="change_time")],
-        _list_view_btn(chat_id),
         [InlineKeyboardButton("⬅️ برگشت", callback_data="back_to_main")]
     ]
     return InlineKeyboardMarkup(rows)
 
 
-def ctl_settings_keyboard(chat_id=None) -> InlineKeyboardMarkup:
+def ctl_settings_keyboard() -> InlineKeyboardMarkup:
     """⚙️ زیرمنویِ تنظیماتِ حینِ بازی (فقط گاد)."""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔁 رندوم مجدد", callback_data="rerandom_roles_confirm")],
         [InlineKeyboardButton("🔄 جایگزینی", callback_data="ctl_sub_open")],
-        _list_view_btn(chat_id),
         [InlineKeyboardButton("↩️ بازگشت", callback_data="ctl_settings_back")],
     ])
 
@@ -7664,388 +7684,6 @@ def scenario_roles_text(g) -> str | None:
     return "\n".join(lines)
 
 
-# ─────── 🪑 لیستِ دایره‌ای: عکسِ میزِ گرد ───────────────────────────────
-# صندلی‌ها دورِ یک میز چیده می‌شوند؛ وضعیت فقط با رنگ و علامت (بدونِ نوشته):
-#   سبز = زنده/ثبت‌نام‌شده | قرمز + خط = خط‌خورده | ✕ = کیک | نقطهٔ قرمز = هر اخطار | صندلی = خالی
-# اگر Pillow/فونت/کتابخانه‌های فارسی نباشند، همان لیستِ متنیِ قدیمی نشان داده می‌شود.
-_SEAT_IMG: dict = {"ok": None, "fonts": {}, "glyph": {}}
-_SEAT_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
-_SEAT_CAPTION_MAX = 1024     # سقفِ کپشنِ عکس در تلگرام
-
-# 🎨 رنگ‌ها
-_SC_BG = (247, 244, 237)
-_SC_TABLE = (232, 225, 208)
-_SC_TABLE_RING = (201, 189, 158)
-_SC_TEXT = (44, 44, 42)
-_SC_MUTED = (128, 126, 120)
-_SC_GREEN = ((225, 240, 212), (78, 140, 43), (39, 80, 10))      # پُر، حلقه، عدد
-_SC_RED = ((249, 220, 220), (196, 64, 64), (121, 31, 31))
-_SC_EMPTY = (166, 160, 150)
-_SC_DOT = (214, 62, 62)
-_SC_MEDAL = {"🥇": ((236, 190, 60), (176, 128, 20)),
-             "🥈": ((200, 204, 210), (130, 134, 142)),
-             "🥉": ((210, 140, 80), (150, 88, 38))}
-
-
-def _seat_img_libs() -> bool:
-    """آیا ساختنِ عکسِ میز ممکن است؟ (یک‌بار بررسی می‌شود)"""
-    if _SEAT_IMG["ok"] is None:
-        try:
-            from PIL import Image, ImageDraw, ImageFont
-            import arabic_reshaper
-            from bidi.algorithm import get_display
-            for _f in ("Vazirmatn-Regular.ttf", "Vazirmatn-Bold.ttf"):
-                if not os.path.exists(os.path.join(_SEAT_FONT_DIR, _f)):
-                    raise FileNotFoundError(_f)
-            _SEAT_IMG.update(Image=Image, ImageDraw=ImageDraw, ImageFont=ImageFont,
-                             reshape=arabic_reshaper.reshape, bidi=get_display, ok=True)
-        except Exception as e:
-            print("⚠️ round-table seating image disabled:", e)
-            _SEAT_IMG["ok"] = False
-    return bool(_SEAT_IMG["ok"])
-
-
-def _seat_font(size: int, bold: bool = False):
-    k = (int(size), bool(bold))
-    f = _SEAT_IMG["fonts"].get(k)
-    if f is None:
-        name = "Vazirmatn-Bold.ttf" if bold else "Vazirmatn-Regular.ttf"
-        f = _SEAT_IMG["ImageFont"].truetype(os.path.join(_SEAT_FONT_DIR, name), int(size),
-                                            layout_engine=_SEAT_IMG["ImageFont"].Layout.BASIC)
-        _SEAT_IMG["fonts"][k] = f
-    return f
-
-
-def _seat_has_glyph(ch: str) -> bool:
-    """حرفی که فونت ندارد (اموجی، خط‌های دیگر) به‌جای مربعِ خالی حذف شود."""
-    r = _SEAT_IMG["glyph"].get(ch)
-    if r is None:
-        f = _seat_font(40)
-        try:
-            if "_notdef" not in _SEAT_IMG:
-                _m = f.getmask("\U0010FFFD")
-                _SEAT_IMG["_notdef"] = (_m.size, bytes(_m))
-            m = f.getmask(ch)
-            r = (m.size, bytes(m)) != _SEAT_IMG["_notdef"]
-        except Exception:
-            r = False
-        _SEAT_IMG["glyph"][ch] = r
-    return r
-
-
-def _seat_clean(s) -> str:
-    """فقط حرف/عدد/علامت‌هایی که فونت دارد (اموجی و نمادها حذف)."""
-    import unicodedata
-    out = []
-    for ch in str(s or ""):
-        if ch == "‌":                      # نیم‌فاصله
-            out.append(ch)
-            continue
-        cat = unicodedata.category(ch)
-        if cat[0] not in "LMNPZ" or cat in ("Zl", "Zp") or "︀" <= ch <= "️":
-            continue
-        if ch != " " and not _seat_has_glyph(ch):
-            continue
-        out.append(ch)
-    return re.sub(r"\s+", " ", "".join(out)).strip()
-
-
-def _seat_vis(s: str) -> str:
-    """متنِ فارسی → شکلِ قابل‌رسم (حروفِ چسبیده + راست‌به‌چپ)."""
-    try:
-        return _SEAT_IMG["bidi"](_SEAT_IMG["reshape"](s))
-    except Exception:
-        return s
-
-
-def _seat_fit(s: str, font, maxw: float) -> str:
-    """اگر اسم جا نشد، از آخر کوتاهش کن و «…» بگذار."""
-    v = _seat_vis(s)
-    if font.getlength(v) <= maxw:
-        return v
-    t = s
-    while len(t) > 1:
-        t = t[:-1].rstrip()
-        v = _seat_vis(t + "…")
-        if font.getlength(v) <= maxw:
-            return v
-    return _seat_vis(t)
-
-
-def _fa_num(n) -> str:
-    return str(n).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
-
-
-def _seat_img_state(g, event_num) -> dict:
-    """📸 هرچه در عکس کشیده می‌شود — فقط داده‌های ساده (برای مقایسه و بازسازی)."""
-    started = getattr(g, "phase", "idle") != "idle"
-    striked = set(getattr(g, "striked", None) or set())
-    kicked = set(getattr(g, "score_kicked", None) or set())
-    warns = getattr(g, "warnings", None)
-    warns = warns if isinstance(warns, dict) else {}
-    seats = []
-    for i in range(1, int(g.max_seats or 0) + 1):
-        if i in (g.seats or {}):
-            uid, name = g.seats[i]
-            try:
-                wn = max(0, int(warns.get(i, 0) or 0))
-            except Exception:
-                wn = 0
-            st = "dead" if (started and i in striked) else "alive"
-            seats.append({"i": i, "name": str(name or ""), "st": st,
-                          "kick": bool(started and i in striked and i in kicked),
-                          "warn": wn, "medals": _MEDAL_CACHE["map"].get(str(uid), "")})
-        else:
-            seats.append({"i": i, "name": None, "st": "empty", "kick": False, "warn": 0, "medals": ""})
-    return {"started": started, "god": str(getattr(g, "god_name", None) or ""),
-            "event": event_num, "scenario": (g.scenario.name if getattr(g, "scenario", None) else ""),
-            "seats": seats}
-
-
-def _seat_img_key(state: dict) -> str:
-    return json.dumps(state, ensure_ascii=False, sort_keys=True)
-
-
-def _draw_chair(d, cx, cy, s, color):
-    """🪑 صندلیِ ساده (پشتی + نشیمن + پایه‌ها)، دورِ نقطهٔ (cx, cy) با اندازهٔ s."""
-    w = s * 0.62
-    lw = max(2, int(s * 0.09))
-    x0, x1 = cx - w / 2, cx + w / 2
-    top, seat_y, bot = cy - s * 0.5, cy + s * 0.05, cy + s * 0.5
-    d.rounded_rectangle([x0, top, x1, seat_y - lw], radius=s * 0.1, outline=color, width=lw)
-    d.rectangle([x0 - s * 0.06, seat_y - lw / 2, x1 + s * 0.06, seat_y + lw], fill=color)
-    d.line([x0, seat_y, x0, bot], fill=color, width=lw)
-    d.line([x1, seat_y, x1, bot], fill=color, width=lw)
-
-
-def _draw_x(d, cx, cy, r, color, width):
-    d.line([cx - r, cy - r, cx + r, cy + r], fill=color, width=width)
-    d.line([cx - r, cy + r, cx + r, cy - r], fill=color, width=width)
-
-
-def _draw_crown(d, cx, cy, s, color):
-    w, h = s * 1.3, s * 0.85
-    x0, y1 = cx - w / 2, cy + h / 2
-    pts = [(x0, y1), (x0, cy - h * 0.15), (cx - w * 0.25, cy + h * 0.1), (cx, cy - h / 2),
-           (cx + w * 0.25, cy + h * 0.1), (cx + w / 2, cy - h * 0.15), (cx + w / 2, y1)]
-    d.polygon(pts, fill=color)
-
-
-def render_seat_image(state: dict) -> bytes:
-    """🖼 عکسِ PNGِ میزِ گرد از روی _seat_img_state."""
-    import io, math
-    Image, ImageDraw = _SEAT_IMG["Image"], _SEAT_IMG["ImageDraw"]
-    S = 2                                   # دو برابر بکش، بعد کوچک کن (لبه‌های نرم)
-    W, H = 1280, 960
-    im = Image.new("RGB", (W * S, H * S), _SC_BG)
-    d = ImageDraw.Draw(im)
-    seats = state.get("seats") or []
-    n = max(1, len(seats))
-    started = bool(state.get("started"))
-
-    if n <= 12:
-        r, fs_name, fs_num = 31, 24, 26
-    elif n <= 16:
-        r, fs_name, fs_num = 28, 22, 24
-    else:
-        r, fs_name, fs_num = 24, 19, 21
-    cx, cy = W / 2, 470
-    ax, ay = 505, 338                      # بیضیِ صندلی‌ها
-    tx, ty = 330, 214                      # بیضیِ میز
-    name_w = min(190, 2 * math.pi * math.sqrt((ax * ax + ay * ay) / 2) / n - 14)
-
-    # میز
-    d.ellipse([(cx - tx) * S, (cy - ty) * S, (cx + tx) * S, (cy + ty) * S],
-              fill=_SC_TABLE, outline=_SC_TABLE_RING, width=3 * S)
-
-    # وسطِ میز: رویداد و سناریو + شمارش
-    f_c1, f_c2 = _seat_font(30 * S, True), _seat_font(24 * S)
-    head = f"رویداد {_fa_num(state.get('event') or 1)}"
-    sc = _seat_clean(state.get("scenario") or "")
-    if sc:
-        head += f" — {sc}"
-    filled = [s for s in seats if s["st"] != "empty"]
-    if started:
-        alive = sum(1 for s in filled if s["st"] == "alive")
-        sub = f"{_fa_num(alive)} زنده  |  {_fa_num(len(filled) - alive)} خارج"
-    else:
-        sub = f"{_fa_num(len(filled))} از {_fa_num(len(seats))} نفر"
-    d.text((cx * S, (cy - 20) * S), _seat_fit(head, f_c1, (2 * tx - 60) * S),
-           font=f_c1, fill=_SC_TEXT, anchor="mm")
-    d.text((cx * S, (cy + 26) * S), _seat_vis(sub), font=f_c2, fill=_SC_MUTED, anchor="mm")
-
-    # راوی بالای میز
-    f_god = _seat_font(24 * S, True)
-    god = _seat_clean(state.get("god") or "") or "؟"
-    gtxt = _seat_fit(f"راوی: {god}", f_god, 360 * S)
-    gw = f_god.getlength(gtxt)
-    gy = 44
-    _draw_crown(d, cx * S + gw / 2 + 22 * S, gy * S, 20 * S, (196, 150, 40))
-    d.text((cx * S - 8 * S, gy * S), gtxt, font=f_god, fill=_SC_TEXT, anchor="mm")
-
-    f_name, f_num = _seat_font(fs_name * S), _seat_font(fs_num * S, True)
-    for k, s in enumerate(seats):
-        ang = -math.pi / 2 + (k + 0.5) * 2 * math.pi / n     # ساعتگرد؛ ۱ سمتِ راستِ راوی
-        x, y = cx + ax * math.cos(ang), cy + ay * math.sin(ang)
-        X, Y, R = x * S, y * S, r * S
-        if s["st"] == "empty":
-            # دایرهٔ خط‌چین + صندلی
-            steps = 24
-            for j in range(steps):
-                if j % 2:
-                    continue
-                a0 = 360 * j / steps
-                d.arc([X - R, Y - R, X + R, Y + R], a0, a0 + 360 / steps,
-                      fill=_SC_EMPTY, width=2 * S)
-            _draw_chair(d, X, Y, R * 1.05, _SC_EMPTY)
-            d.text((X, Y + R + 18 * S), _seat_vis(f"{s['i']} خالی"),
-                   font=f_name, fill=_SC_MUTED, anchor="mm")
-            continue
-
-        fill, ring, numc = _SC_GREEN if s["st"] == "alive" else _SC_RED
-        d.ellipse([X - R, Y - R, X + R, Y + R], fill=fill, outline=ring, width=3 * S)
-        d.text((X, Y + 1 * S), str(s["i"]), font=f_num, fill=numc, anchor="mm")
-        if s.get("kick"):
-            kr = 11 * S
-            kx, ky = X + R * 0.78, Y - R * 0.78
-            d.ellipse([kx - kr, ky - kr, kx + kr, ky + kr], fill=_SC_DOT, outline=_SC_BG, width=2 * S)
-            _draw_x(d, kx, ky, kr * 0.45, (255, 255, 255), 3 * S)
-
-        # اسم (+ مدال‌ها سمتِ چپِ اسم، مثلِ لیستِ متنی)
-        medals = [m for m in str(s.get("medals") or "") if m in _SC_MEDAL][:5]
-        md, mg = 15 * S, 4 * S
-        mw = (len(medals) * (md + mg)) if medals else 0
-        nm = _seat_clean(s.get("name")) or "؟"
-        vis = _seat_fit(nm, f_name, name_w * S - mw)
-        tw = f_name.getlength(vis)
-        ny = Y + R + 18 * S
-        left = X - (tw + mw) / 2
-        dead = s["st"] != "alive"
-        d.text((left + mw + tw / 2, ny), vis, font=f_name,
-               fill=_SC_MUTED if dead else _SC_TEXT, anchor="mm")
-        if dead:
-            d.line([left + mw - 3 * S, ny + 1 * S, left + mw + tw + 3 * S, ny + 1 * S],
-                   fill=_SC_MUTED, width=2 * S)
-        for j, m in enumerate(medals):
-            mc, mr = _SC_MEDAL[m]
-            mx = left + j * (md + mg) + md / 2
-            d.ellipse([mx - md / 2, ny - md / 2, mx + md / 2, ny + md / 2], fill=mc, outline=mr, width=2 * S)
-
-        # اخطارها: هر اخطار یک نقطهٔ قرمز زیرِ اسم
-        wn = min(int(s.get("warn") or 0), 6)
-        if wn:
-            dr, dg = 5 * S, 14 * S
-            dy = ny + (fs_name * 0.5 + 10) * S
-            x0 = X - (wn - 1) * dg / 2
-            for j in range(wn):
-                d.ellipse([x0 + j * dg - dr, dy - dr, x0 + j * dg + dr, dy + dr], fill=_SC_DOT)
-
-    # راهنما (پایینِ عکس)
-    f_lg = _seat_font(20 * S)
-    items = [("alive", "ثبت‌نام‌شده" if not started else "زنده")]
-    if started:
-        items += [("dead", "خط خورده"), ("kick", "کیک")]
-    items += [("warn", "اخطار"), ("empty", "صندلیِ خالی")]
-    widths = [f_lg.getlength(_seat_vis(t)) + 34 * S for _, t in items]
-    gap = 36 * S
-    total = sum(widths) + gap * (len(items) - 1)
-    x = (W * S + total) / 2                 # راست‌به‌چپ
-    ly = (H - 30) * S
-    for (kind, t), w in zip(items, widths):
-        ix = x - 10 * S
-        if kind in ("alive", "dead"):
-            fill, ring, _ = _SC_GREEN if kind == "alive" else _SC_RED
-            d.ellipse([ix - 9 * S, ly - 9 * S, ix + 9 * S, ly + 9 * S], fill=fill, outline=ring, width=2 * S)
-        elif kind == "kick":
-            d.ellipse([ix - 9 * S, ly - 9 * S, ix + 9 * S, ly + 9 * S], fill=_SC_DOT)
-            _draw_x(d, ix, ly, 4 * S, (255, 255, 255), 2 * S)
-        elif kind == "warn":
-            d.ellipse([ix - 5 * S, ly - 5 * S, ix + 5 * S, ly + 5 * S], fill=_SC_DOT)
-        else:
-            _draw_chair(d, ix, ly, 20 * S, _SC_EMPTY)
-        d.text((x - 26 * S, ly), _seat_vis(t), font=f_lg, fill=_SC_MUTED, anchor="rm")
-        x -= w + gap
-
-    im = im.resize((W, H), Image.LANCZOS)
-    buf = io.BytesIO()
-    im.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
-
-
-async def _publish_seating_photo(ctx, chat_id: int, g, caption: str, kb, state: dict) -> bool:
-    """🪑 فرستادن/ویرایشِ لیست به‌صورتِ عکسِ میزِ گرد.
-    عکس فقط وقتی دوباره کشیده می‌شود که چیزی در آن عوض شده باشد؛ وگرنه فقط کپشن/دکمه‌ها.
-    False = نشد → همان لیستِ متنی فرستاده شود."""
-    from telegram import InputMediaPhoto
-    key = _seat_img_key(state)
-    cur = g.last_seating_msg_id
-    prev = getattr(g, "seating_img", None)
-    is_photo = bool(cur and isinstance(prev, (tuple, list)) and len(prev) == 2 and prev[0] == cur)
-    try:
-        if is_photo and prev[1] == key:
-            try:
-                await _retry(ctx.bot.edit_message_caption(
-                    chat_id=chat_id, message_id=cur, caption=caption,
-                    parse_mode="HTML", reply_markup=kb))
-            except BadRequest as e:
-                if "not modified" not in str(e).lower():
-                    raise
-                try:
-                    await _retry(ctx.bot.edit_message_reply_markup(
-                        chat_id=chat_id, message_id=cur, reply_markup=kb))
-                except BadRequest as e2:
-                    if "not modified" not in str(e2).lower():
-                        raise
-            return True
-        if is_photo:
-            png = await asyncio.to_thread(render_seat_image, state)
-            await _retry(ctx.bot.edit_message_media(
-                chat_id=chat_id, message_id=cur,
-                media=InputMediaPhoto(png, caption=caption, parse_mode="HTML"),
-                reply_markup=kb))
-            g.seating_img = (cur, key)
-            return True
-    except (TimedOut, RetryAfter):
-        return True          # خطای گذرا – پیام جدید نفرست
-    except BadRequest as e:
-        if "not modified" in str(e).lower():
-            return True
-        print("⚠️ seating photo edit:", e)   # پیام پاک شده/قابلِ ویرایش نیست → پیامِ تازه
-    except Exception as e:
-        print("⚠️ seating photo edit:", e)
-
-    # 🆕 پیامِ تازه: بارِ اول، یا جایگزینِ لیستِ متنیِ قبلی / پیامِ ازدست‌رفته
-    try:
-        png = await asyncio.to_thread(render_seat_image, state)
-        msg = await _retry(ctx.bot.send_photo(
-            chat_id, photo=png, caption=caption, parse_mode="HTML", reply_markup=kb))
-    except (TimedOut, RetryAfter):
-        return True
-    except Exception as e:
-        print("⚠️ seating photo send:", e)
-        return False
-    g.last_seating_msg_id = msg.message_id
-    g.seating_img = (msg.message_id, key)
-    if chat_id < 0:
-        try:
-            await _retry(ctx.bot.pin_chat_message(chat_id, msg.message_id, disable_notification=True))
-        except Exception:
-            pass
-    if cur and cur != msg.message_id:
-        try:
-            await ctx.bot.delete_message(chat_id, cur)
-        except Exception:
-            pass
-    return True
-
-
-def _seat_caption_len(html_text: str) -> int:
-    """طولِ کپشن همان‌طور که تلگرام می‌شمارد (بعد از حذفِ تگ‌ها)."""
-    from html import unescape
-    t = unescape(re.sub(r"<[^>]+>", "", html_text))
-    return len(t.encode("utf-16-le")) // 2
-
-
 # ─────── تابع اصلاح‌ شده ───────────────────────────────────
 async def publish_seating(
     ctx,
@@ -8116,7 +7754,6 @@ async def publish_seating(
         if g.scenario:
             lines.append(f"{cr}📜 <b>سناریو:</b> {g.scenario.name} | 👥 {sum(g.scenario.roles.values())} نفر")
 
-        _head_n = len(lines)          # 🪑 تا اینجا = سربرگِ کپشنِ عکسِ میز
         lines.append(f"\n\n{cr}📂 <b>بازیکنان:</b>\n")
 
         # لیست صندلی‌ها
@@ -8153,7 +7790,6 @@ async def publish_seating(
                 # صندلی خالی
                 line = f"⬜{i} /{i}" if game_started else f"♚{i} ⬜ /{i}"
             lines.append(line)
-        _seats_end = len(lines)
 
         # استعلام وضعیت
         if g.status_counts.get("citizen", 0) > 0 or g.status_counts.get("mafia", 0) > 0:
@@ -8166,31 +7802,6 @@ async def publish_seating(
             lines.append(f"ℹ️ <i>{g.ui_hint}</i>")
 
         text = "\n".join(lines)
-
-        # 🪑 لیستِ دایره‌ای: اسم‌ها در عکسِ میزِ گرد؛ زیرِ عکس سربرگ + صندلی‌های خالی
-        #    فقط اگر گاد در تنظیمات «🖼 تغییر نمای لیست» را روی «عکس» گذاشته باشد
-        #    (پیش‌فرض یا اگر عکس ممکن نبود: همان لیستِ متنیِ بالا)
-        img_state, caption = None, None
-        if _list_photo_on(chat_id) and _seat_img_libs():
-            try:
-                _empty = [i for i in range(1, g.max_seats + 1) if i not in g.seats]
-                if _empty:
-                    _mid = [f"\n{cr}🪑 <b>صندلی‌های خالی:</b> " + " ".join(f"/{i}" for i in _empty)]
-                elif not game_started:
-                    _mid = [f"\n{cr}✅ <b>همهٔ صندلی‌ها پر است.</b>"]
-                else:
-                    _mid = []
-                _tail = lines[_seats_end:]
-                caption = "\n".join(lines[:_head_n] + _mid + _tail)
-                if _seat_caption_len(caption) > _SEAT_CAPTION_MAX:
-                    # ℹ️ راهنما جا نشد → بدونِ راهنما؛ باز هم نشد → لیستِ متنی
-                    _tail = [t for t in _tail if not t.startswith("ℹ️")]
-                    caption = "\n".join(lines[:_head_n] + _mid + _tail)
-                if _seat_caption_len(caption) <= _SEAT_CAPTION_MAX:
-                    img_state = _seat_img_state(g, event_num)
-            except Exception as e:
-                print("⚠️ seating image state:", e)
-                img_state = None
 
         # انتخاب کیبورد
         if custom_kb is not None:
@@ -8220,20 +7831,13 @@ async def publish_seating(
             g.last_snapshot = {
                 "text": text,
                 "kb": kb.to_dict(),  # کیبورد رو به dict ذخیره می‌کنیم
-                "caption": caption if img_state is not None else None,   # 🪑 عکسِ میز
-                "img": img_state,
             }
             store.save()
         except Exception as e:
             print("⚠️ snapshot save error:", e)
-        # 🪑 عکسِ میزِ گرد (اگر نشد → پایین همان لیستِ متنی)
-        _sent_as_photo = (img_state is not None
-                          and await _publish_seating_photo(ctx, chat_id, g, caption, kb, img_state))
         # پیام لیست
         try:
-            if _sent_as_photo:
-                pass
-            elif g.last_seating_msg_id:
+            if g.last_seating_msg_id:
                 try:
                     await _retry(ctx.bot.edit_message_text(
                         chat_id=chat_id,
@@ -11096,14 +10700,7 @@ def _night_all_done(g) -> bool:
             return False   # مین فعال شده و منتظر فدای دن‌مافیا هستیم
         if not ({"mafia", "hacker"} <= d):
             return False
-        need = set()
-        if not g.lawyer_used and _find_seat_role_sub(g, _R_LAWYER) is not None:
-            need.add("lawyer")
-        # 💣 بعد از یاغی، محافظ اصلاً اکت نمی‌گیرد → شب هم منتظرش نمی‌ماند
-        if alive(_R_GUARD) and not getattr(g, "nem_yaghi_used", False):
-            need.add("guard")
-        if not g.night_doctor_blocked and alive(_R_DOCTOR):
-            need.add("doctor")
+        need = _nem_pre_guide_need(g)
         if alive(_R_GUIDE):
             need.add("guide")
         # 🔎 شهروندی که راهنمایی گرفته باید استعلامش را بگیرد — تا آن موقع شب تمام نیست
@@ -11277,6 +10874,7 @@ async def start_night(ctx, chat_id, g):
     g.night_don_defuse = False
     g.night_don_act = None
     g.night_guide_target = None
+    g.night_guide_opened = False
     g.night_guide_recipient_inv = None
     g.night_nato_correct = False
     g.night_lawyer_target = None
@@ -11286,7 +10884,8 @@ async def start_night(ctx, chat_id, g):
     g.night_pending_dead = []
     g.night_pending_reasons = {}
     g.night_god_notified = False
-    g.night_kick_seat = None
+    g.night_kick_seats = []
+    g.night_kick_info = {}
     g.night_mine_handled = False
     g.night_mine_sacrifice = None
     # per-night تکاور
@@ -11828,11 +11427,11 @@ def _burn_seat_acts(g, seat, force=False):
 
 def _add_night_kick(g, dead, reasons):
     """👢 کیکِ شب (انتخابِ گاد) — جزو کشته‌های شب، ولی جدا گزارش می‌شود."""
-    ks = getattr(g, "night_kick_seat", None)
-    if ks and ks in g.seats and ks not in (g.striked or set()):
-        dead.add(ks)
-        reasons[ks] = "کیک شب"
-        g.score_kicked.add(ks)   # 🏅 انضباطِ کیک‌شده = ۰
+    for ks in getattr(g, "night_kick_seats", None) or []:
+        if ks in g.seats and ks not in (g.striked or set()):
+            dead.add(ks)
+            reasons[ks] = "کیک شب"
+            g.score_kicked.add(ks)   # 🏅 انضباطِ کیک‌شده = ۰
 
 
 async def _shot_outcome_report(ctx, g, dead, reasons, zereh_warn=None):
@@ -12572,7 +12171,7 @@ async def _resolve_baazpors(ctx, chat_id, g):
     #    مگر اینکه گاد خودش دستی بسته باشد (اکتِ دستی بر کیک اولویت دارد)
     if (hunter is not None and not _god_acted_for(g, hunter)
             and (hunter in (g.score_kicked or set())
-                 or hunter == getattr(g, "night_kick_seat", None))):
+                 or hunter in (getattr(g, "night_kick_seats", None) or []))):
         ht = None
     if hunter is not None and hunter in dead and ht and ht in g.seats and ht not in dead:
         draggable = (ht in _mafia_seats(g)) and (_seat_role_norm(g, ht) != _R_GODFATHER)
@@ -14646,6 +14245,11 @@ async def _burn_advance(ctx, chat_id, g):
                 g.night_done.add("burn_mine_advanced")
                 store.save()
                 await _nem_open_mafia(ctx, chat_id, g)
+            # 🧑‍⚖️ نامِ نقش «وکیل(شهر)» است و در role_keys پیدا نمی‌شود — بدونِ این، با سوختنِ
+            #    وکیل، راهنما (که منتظرِ اوست) هیچ‌وقت باز نمی‌شد
+            if _find_seat_role_sub(g, _R_LAWYER) in burned:
+                g.night_done.add("lawyer")
+                store.save()
             # ⛓ دن/هکرِ سوخته → بقیه‌ی اکت‌ها باز شوند (idempotent)؛ و اگر همه تمام شد، مین
             await _nem_check_open_rest(ctx, chat_id, g)
             await _nem_trigger_mine(ctx, chat_id, g)
@@ -17820,7 +17424,7 @@ async def handle_baazpors_callback(update, ctx):
 
 # ═════════════════════════════════════════════════════════════
 #  موتور شبِ خودکار — سناریو «نماینده»
-#  ترتیب اکت: مین‌گذار → (دن‌مافیا + هکر) → (وکیل/محافظ/پزشک/راهنما)
+#  ترتیب اکت: مین‌گذار → (دن‌مافیا + هکر) → (وکیل/محافظ/پزشک) → راهنما
 # ═════════════════════════════════════════════════════════════
 NEMAYANDE_KEY = "نماینده"
 _R_DON    = _nz("دن‌مافیا")
@@ -17997,8 +17601,42 @@ async def _nem_open_mafia(ctx, chat_id, g):
     await _nem_check_open_rest(ctx, chat_id, g)
 
 
+def _nem_pre_guide_need(g) -> set:
+    """اکت‌هایی که امشب باید قبل از راهنما ثبت شده باشند (وکیل/محافظ/پزشک)."""
+    need = set()
+    if not g.lawyer_used and _find_seat_role_sub(g, _R_LAWYER) is not None:
+        need.add("lawyer")
+    # 💣 بعد از یاغی، محافظ اصلاً اکت نمی‌گیرد → شب هم منتظرش نمی‌ماند
+    if _find_seat_by_role(g, _R_GUARD) is not None and not getattr(g, "nem_yaghi_used", False):
+        need.add("guard")
+    if not g.night_doctor_blocked and _find_seat_by_role(g, _R_DOCTOR) is not None:
+        need.add("doctor")
+    return need
+
+
+async def _nem_check_open_guide(ctx, chat_id, g):
+    """🧭 راهنما آخرین اکت است: فقط وقتی وکیل و محافظ و پزشک اکتشان قطعی شده باز می‌شود
+    (وگرنه خبرِ راهنمایی وسطِ اکتِ خودِ آن‌ها می‌رسید). با پرچم، فقط یک‌بار در شب."""
+    if not g.night_active or not g.night_rest_opened or g.night_guide_opened:
+        return
+    if not (_nem_pre_guide_need(g) <= (g.night_done or set())):
+        return
+    g.night_guide_opened = True
+    store.save()
+    gd = _find_seat_by_role(g, _R_GUIDE)
+    if gd:
+        gduid = g.seats[gd][0]
+        targets = [s for s in _alive_seats(g) if s != gd and s != g.guide_last_target]
+        m = await _safe_pm(ctx, gduid, "🧭 به چه کسی راهنمایی می‌دهی؟",
+                           _kb_night_seats(targets, g, "nem_guide_", confirm_cb="nem_guide_confirm"))
+        if m:
+            g.night_pm_msgs[gduid] = m.message_id
+        store.save()
+
+
 async def _nem_check_open_rest(ctx, chat_id, g):
     if g.night_rest_opened:
+        await _nem_check_open_guide(ctx, chat_id, g)
         return
     if "mafia" not in g.night_done or "hacker" not in g.night_done:
         return
@@ -18042,16 +17680,9 @@ async def _nem_check_open_rest(ctx, chat_id, g):
             if m:
                 g.night_pm_msgs[duid] = m.message_id
 
-    # 🧭 راهنما (آخرین اکت)
-    gd = _find_seat_by_role(g, _R_GUIDE)
-    if gd:
-        gduid = g.seats[gd][0]
-        targets = [s for s in _alive_seats(g) if s != gd and s != g.guide_last_target]
-        m = await _safe_pm(ctx, gduid, "🧭 به چه کسی راهنمایی می‌دهی؟",
-                           _kb_night_seats(targets, g, "nem_guide_", confirm_cb="nem_guide_confirm"))
-        if m:
-            g.night_pm_msgs[gduid] = m.message_id
     store.save()
+    # 🧭 راهنما (آخرین اکت) — اگر هیچ‌کدام از بالایی‌ها امشب اکتی ندارند، همین حالا
+    await _nem_check_open_guide(ctx, chat_id, g)
     # ⏳ نگهبانِ مین: هر ۳ ثانیه چک می‌کند و فقط وقتی «همه‌ی اکت‌ها» تمام شد اعلام می‌کند
     asyncio.create_task(_nem_mine_watch(ctx, chat_id, g))
 
@@ -18387,6 +18018,7 @@ async def handle_nemayande_callback(update, ctx):
         await _night_report(ctx, g, "🧑‍⚖️ وکیل → استفاده نکرد")
         g.night_done.add("lawyer")
         store.save()
+        await _nem_check_open_guide(ctx, chat_id, g)
         return
 
     if data == "nem_law_yes":
@@ -18408,6 +18040,7 @@ async def handle_nemayande_callback(update, ctx):
         await _night_report(ctx, g, f"🧑‍⚖️ وکیل → وکالت <b>{s}. {escape(tname, quote=False)}</b>")
         g.night_done.add("lawyer")
         store.save()
+        await _nem_check_open_guide(ctx, chat_id, g)
         return
 
     if data.startswith("nem_law_"):
@@ -18439,6 +18072,7 @@ async def handle_nemayande_callback(update, ctx):
             _sc_add(g, _grd, "act", 15, f"محافظت از شهروند ({s})")
         g.night_done.add("guard")
         store.save()
+        await _nem_check_open_guide(ctx, chat_id, g)
         return
 
     if data.startswith("nem_grd_"):
@@ -18466,6 +18100,7 @@ async def handle_nemayande_callback(update, ctx):
         await _night_report(ctx, g, f"💉 پزشک → سیو: <b>{escape(names, quote=False)}</b>")
         g.night_done.add("doctor")
         store.save()
+        await _nem_check_open_guide(ctx, chat_id, g)
         return
 
     if data.startswith("nem_doc_"):
@@ -24545,8 +24180,24 @@ async def handle_shahname_god_callback(update, ctx):
         return
 
 
+def _nkick_undo_kb(s, label="↩️ لغو کیک"):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=f"nkick_undo_{s}")]])
+
+
+def _nkick_kb(g, uid):
+    """لیستِ کیکِ شب: زنده‌ها برای انتخاب، و کیک‌شده‌های امشب پایینش با دکمهٔ لغو."""
+    done = [s for s in (g.night_kick_seats or []) if s in g.seats]
+    kb = _kb_night_seats([s for s in _alive_seats(g) if s not in done], g, "nkick_",
+                         selected=g.night_sel.get(uid), confirm_cb="nkick_ok")
+    rows = [list(r) for r in kb.inline_keyboard]
+    for s in done:
+        rows.append([InlineKeyboardButton(f"👢 {s} {g.seats[s][1]} — ↩️ لغو کیک",
+                                          callback_data=f"nkick_undo_{s}")])
+    return InlineKeyboardMarkup(rows)
+
+
 async def handle_night_kick_callback(update, ctx):
-    """👢 کیک شب — انتخابِ گاد در پیوی (همه‌ی سناریوها)."""
+    """👢 کیک شب — انتخابِ گاد در پیوی (همه‌ی سناریوها). چند نفر هم می‌شود؛ تا قبل از «روز» لغوشدنی."""
     q = update.callback_query
     data = q.data
     uid = q.from_user.id
@@ -24563,9 +24214,7 @@ async def handle_night_kick_callback(update, ctx):
     mid = q.message.message_id if q.message else None
 
     if data == "nkick_open":
-        await _safe_pm(ctx, uid, "👢 چه کسی کیکِ شب می‌شود؟",
-                       _kb_night_seats(_alive_seats(g), g, "nkick_",
-                                       selected=g.night_sel.get(uid), confirm_cb="nkick_ok"))
+        await _safe_pm(ctx, uid, "👢 چه کسی کیکِ شب می‌شود؟", _nkick_kb(g, uid))
         return
 
     if data == "nkick_no":
@@ -24573,9 +24222,42 @@ async def handle_night_kick_callback(update, ctx):
         return
 
     if data == "nkick_yes":
-        await _edit_pm(ctx, uid, mid, "👢 چه کسی کیکِ شب می‌شود؟",
-                       _kb_night_seats(_alive_seats(g), g, "nkick_",
-                                       selected=g.night_sel.get(uid), confirm_cb="nkick_ok"))
+        await _edit_pm(ctx, uid, mid, "👢 چه کسی کیکِ شب می‌شود؟", _nkick_kb(g, uid))
+        return
+
+    if data.startswith("nkick_undo_"):
+        s = int(data.rsplit("_", 1)[1])
+        _was = s in g.night_kick_seats
+        info = g.night_kick_info.get(s)
+        if s not in g.seats or (not _was and info is None):
+            await _close_pm(ctx, uid, mid, "ℹ️ این کیک قبلاً لغو شده.")
+            return
+        if _was:
+            g.night_kick_seats.remove(s)
+        _ku, _tn = g.seats[s]
+        _ok = unrecord_kick(_ku, info or {})
+        if _ok:
+            g.night_kick_info.pop(s, None)
+        store.save()
+        await _close_pm(ctx, uid, mid,
+                        f"↩️ کیکِ شب لغو شد: {s}. {_tn}\n"
+                        f"هنگامِ روز خط نمی‌خورد. (اکتِ امشبش سوخته می‌ماند)\n"
+                        + ("📊 کیکش از آمار هم برداشته شد." if _ok else
+                           "⚠️ ولی کیکش از آمار برداشته نشد (گیت‌هاب جواب نداد) — دکمهٔ زیر را دوباره بزن."))
+        if not _ok:
+            try:
+                await ctx.bot.edit_message_reply_markup(
+                    chat_id=uid, message_id=mid, reply_markup=_nkick_undo_kb(s, "🔁 برداشتن از آمار"))
+            except Exception:
+                pass
+        if _was:
+            await _night_report(ctx, g, f"↩️ لغوِ کیک شب: <b>{s}. {escape(_tn, quote=False)}</b>")
+            if (info or {}).get("told"):       # به خودش گفته بودیم کیک شده
+                try:
+                    await ctx.bot.send_message(
+                        _ku, "↩️ کیکت لغو شد — در بازی هستی. (امشب دیگر اکت نداری)")
+                except Exception:
+                    pass
         return
 
     if data == "nkick_ok":
@@ -24583,7 +24265,11 @@ async def handle_night_kick_callback(update, ctx):
         if not s:
             await safe_q_answer(q, "اول یک نفر را انتخاب کن.", show_alert=True)
             return
-        g.night_kick_seat = s
+        if s in g.night_kick_seats:            # از لیستِ کهنه — دوبار در آمار ثبت نشود
+            g.night_sel.pop(uid, None)
+            await _edit_pm(ctx, uid, mid, "👢 چه کسی کیکِ شب می‌شود؟", _nkick_kb(g, uid))
+            return
+        g.night_kick_seats.append(s)
         g.night_sel.pop(uid, None)
         _tn = g.seats[s][1]
         # 👢 کیک‌شده امشب اکت ندارد (مثل سوختن) + شاتِ معطلش به مافیای بعدی پاس می‌شود
@@ -24594,6 +24280,14 @@ async def handle_night_kick_callback(update, ctx):
         _ku = g.seats[s][0]
         g.night_burned_uids.add(_ku)
         _kpm = (g.night_pm_msgs or {}).get(_ku)
+        # 👢 شمارشِ کیک + محرومیتِ احتمالی (اگر لغوِ قبلی از آمار برنگشته بود، همان حساب است)
+        _info = g.night_kick_info.get(s)
+        if _info is None:
+            _info = g.night_kick_info[s] = {}
+            _bd = record_kick(_ku, _tn, _info)
+        else:
+            _bd = _info.get("banned")
+        _info["told"] = bool(_kpm)
         if _kpm:
             try:
                 await _close_pm(ctx, _ku, _kpm, "👢 کیک شدی — امشب اکت نداری.")
@@ -24601,13 +24295,18 @@ async def handle_night_kick_callback(update, ctx):
                 pass
         await _burn_advance(ctx, chat_id, g)   # ⛓ کیک هم صفِ اولویت‌دار را جلو ببرد
         _kside = _sc_side(g, s)
-        _bd = record_kick(g.seats[s][0], _tn)   # 👢 شمارشِ کیک + محرومیتِ احتمالی
         await _close_pm(ctx, uid, mid,
                         f"👢 کیک شب ثبت شد: {s}. {_tn} ({_kside})\n"
                         f"(امشب اکت ندارد و هنگامِ روز خط می‌خورد)"
                         + (f"\n\n⛔ به {KICK_BAN_LIMIT} کیک رسید — "
                            f"{KICK_BAN_DAYS} روز حقِ نشستن در هیچ لیستی ندارد."
                            if _bd else ""))
+        if s in g.night_kick_seats:            # (شاید همین وسط از لیستِ دیگری لغو شده باشد)
+            try:
+                await ctx.bot.edit_message_reply_markup(chat_id=uid, message_id=mid,
+                                                        reply_markup=_nkick_undo_kb(s))
+            except Exception:
+                pass
         await _night_report(ctx, g, f"👢 کیک شب: <b>{s}. {escape(_tn, quote=False)}</b> ({_kside})")
         # 📢 اعلامِ عمومی (با ساید) موقعِ «روز» فرستاده می‌شود، نه الان — که شب چیزی لو نرود
         store.save()
@@ -24615,10 +24314,10 @@ async def handle_night_kick_callback(update, ctx):
 
     if data.startswith("nkick_"):
         s = int(data.rsplit("_", 1)[1])
-        g.night_sel[uid] = s
-        store.save()
-        await _edit_pm(ctx, uid, mid, "👢 چه کسی کیکِ شب می‌شود؟",
-                       _kb_night_seats(_alive_seats(g), g, "nkick_", selected=s, confirm_cb="nkick_ok"))
+        if s not in g.night_kick_seats:
+            g.night_sel[uid] = s
+            store.save()
+        await _edit_pm(ctx, uid, mid, "👢 چه کسی کیکِ شب می‌شود؟", _nkick_kb(g, uid))
         return
 
 
@@ -25052,20 +24751,8 @@ async def callback_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await ctx.bot.edit_message_reply_markup(
             chat_id=chat,
             message_id=g.last_seating_msg_id,
-            reply_markup=settings_keyboard(chat)
+            reply_markup=settings_keyboard()
         )
-        return
-
-    # 🖼 «تغییر نمای لیست»: خطی ⇄ عکسِ میزِ گرد (برای همین گروه، تا دوباره عوض شود)
-    if data == "list_view_toggle":
-        if uid != g.god_id:
-            await safe_q_answer(q, "⛔ فقط گادِ بازی.", show_alert=True)
-            return
-        _on = not _list_photo_on(chat)
-        _list_photo_set(chat, _on)
-        await safe_q_answer(q, "🖼 لیست عکسی شد." if _on else "📝 لیست خطی شد.")
-        _kb = settings_keyboard(chat) if g.phase == "idle" else ctl_settings_keyboard(chat)
-        await publish_seating(ctx, chat, g, mode=_ui_mode(g), custom_kb=_kb)
         return
 
     if data == "back_to_main" and uid == g.god_id:
@@ -25085,7 +24772,7 @@ async def callback_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_q_answer(q)
 
         if data == "ctl_settings":
-            await set_hint_and_kb(ctx, chat, g, None, ctl_settings_keyboard(chat), mode=CTRL)
+            await set_hint_and_kb(ctx, chat, g, None, ctl_settings_keyboard(), mode=CTRL)
             return
 
         if data == "ctl_settings_back":
@@ -29514,6 +29201,8 @@ async def _room_send_link(ctx, g, uid):
         pass
     g.mafia_room_members.add(uid)
     store.save()
+    # 🧹 برای نگهبانِ اتاق — کلِ بازیکن‌ها، نه فقط مافیا، تا از روی گیست نقشی لو نرود
+    _room_log_note(g.mafia_room_id, {uid, g.god_id} | {u for u, _n in g.seats.values()})
     try:
         await ctx.bot.send_message(uid, f"🔗 لینک گروه مافیا:\n{g.mafia_room_link}")
     except Exception:
@@ -29583,8 +29272,77 @@ async def _room_set_locked(ctx, g, locked: bool):
         pass
 
 
+async def _room_people(bot, rid):
+    """(چند آدمِ عادی داخلِ اتاق است — بی ادمین‌ها و بات، آیدیِ ادمین‌ها) یا None اگر تلگرام جواب نداد."""
+    try:
+        adm = [a.user for a in await bot.get_chat_administrators(rid)]
+        n = await bot.get_chat_member_count(rid)
+    except Exception:
+        return None
+    return max(0, n - 1 - sum(1 for a in adm if not a.is_bot)), {a.id for a in adm}
+
+
+ROOM_EVICT_SEC = 25      # سقفِ معطلیِ معارفه برای بیرون‌کردنِ جامانده‌ها
+
+
+async def _room_evict(bot, rid):
+    """🚪 پیش از دادنِ اتاق به بازیِ تازه: جامانده‌های بازی‌های قبلی بیرون.
+    برمی‌گرداند چند نفر باز مانده‌اند (None = تلگرام جواب نداد)."""
+    cur = await _room_people(bot, rid)
+    if cur is None:
+        return None
+    left, skip = cur
+    if left <= 0:
+        return 0
+    await _room_log_sync()                      # دفترِ نگهبان: چه کسانی واردِ این اتاق شده‌اند
+    data = _ROOM_LOG["data"]
+    ent = data.setdefault(str(rid), {"u": {}})
+    end, errs = time.monotonic() + ROOM_EVICT_SEC, 0
+    sem = asyncio.Semaphore(5)
+
+    async def one(x):
+        nonlocal left, errs
+        async with sem:
+            if left <= 0 or errs >= 3 or time.monotonic() > end:
+                return
+            res = await _room_guard_remove(bot, rid, x, wait=False)
+            if res is None:
+                errs += 1
+                return
+            if ent["u"].pop(str(x), None) is not None:
+                _ROOM_LOG["dirty"] = True
+            if res:
+                left -= 1
+
+    await asyncio.gather(*(one(x) for x in {int(k) for k in ent["u"]} - skip))
+    # 👤 هنوز کسی هست → بینِ همهٔ آدم‌هایی که بات می‌شناسد بگرد (مگر همین تعداد قبلاً پیدا نشده باشد)
+    if left > 0 and ent.get("scan") != left:
+        known = set(await asyncio.to_thread(load_usernames_from_gist) or {})
+        for e in data.values():
+            known |= {int(k) for k in e["u"]}
+        for x in store.games.values():
+            known |= {p for p, _n in (x.seats or {}).values()} | {x.god_id}
+        await asyncio.gather(*(one(x) for x in known - skip - {None}))
+        if left > 0 and errs == 0 and time.monotonic() <= end:
+            ent["scan"] = left
+            _ROOM_LOG["dirty"] = True
+    cur = await _room_people(bot, rid)
+    return cur[0] if cur else left
+
+
+_ROOM_PICK_LOCK = {"lock": None}
+
+
 async def _room_allocate(ctx, g):
-    """یک اتاقِ آزاد به این بازی اختصاص می‌دهد و لینک می‌سازد."""
+    """یک اتاقِ آزاد و «خالی» به این بازی اختصاص می‌دهد و لینک می‌سازد.
+    (یکی‌یکی، تا دو بازیِ هم‌زمان یک اتاق را برندارند)"""
+    if _ROOM_PICK_LOCK["lock"] is None:
+        _ROOM_PICK_LOCK["lock"] = asyncio.Lock()
+    async with _ROOM_PICK_LOCK["lock"]:
+        return await _room_allocate_now(ctx, g)
+
+
+async def _room_allocate_now(ctx, g):
     if g.mafia_room_id:
         return True
     rooms = load_mafia_rooms()
@@ -29617,6 +29375,12 @@ async def _room_allocate(ctx, g):
                    for x in holders.get(rid, []))
     held_rooms = sorted([r for r in rooms if r in holders and r not in free_rooms],
                         key=_oldest_ts)
+    # 👥 «آزاد» یعنی بات بازیِ زنده‌ای برایش یادش نیست — ولی بعد از ری‌استارت ممکن است هنوز آدم
+    #    داخلش باشد. پس از خودِ تلگرام پرسیده می‌شود: اول خالی‌ها (به همان ترتیبِ نوبت)، بعد
+    #    آن‌هایی که تلگرام جواب نداد، بعد خلوت‌ترین.
+    people = dict(zip(free_rooms, await asyncio.gather(
+        *(_room_people(ctx.bot, r) for r in free_rooms))))
+    free_rooms.sort(key=lambda r: 0.5 if people[r] is None else people[r][0])
     # اول آزادها، بعد (در صورت نیاز) مشغول‌ها از قدیمی‌ترین — تا اولین اتاقِ «سالم» پیدا شود
     candidates = free_rooms + held_rooms
     if not candidates:
@@ -29674,6 +29438,19 @@ async def _room_allocate(ctx, g):
             save_mafia_rooms(rooms)
         except Exception:
             pass
+        # 🚪 اتاقِ خالی پیدا نشده بود → قبل از رفتنِ لینک، جامانده‌ها بیرون
+        if (people.get(room) or (None,))[0] != 0:
+            left = None
+            try:
+                left = await _room_evict(ctx.bot, room)
+            except Exception as e:
+                print(f"⚠️ room evict {room}:", e)
+            if left:
+                await _night_report(
+                    ctx, g,
+                    f"⚠️ <b>اتاقِ مافیا خالی نیست:</b> {left} نفر از قبل داخلش مانده که بات نتوانست "
+                    "بیرونشان کند، و اتاقِ خالیِ دیگری هم نبود.\n"
+                    "تا ادمینِ آن اتاق بیرونشان نکند، چتِ مافیا را می‌بینند.")
         await _room_set_locked(ctx, g, False)   # شبِ معارفه باز باشد
         return True
 
@@ -29817,6 +29594,251 @@ async def _room_cleanup(ctx, g):
     g.mafia_room_kicked = set()
     g.mafia_room_taken_at = None
     store.save()
+
+
+# ═══════════ 🧹 نگهبانِ اتاق‌های مافیا ═══════════
+# اگر بات وسطِ بازی ری‌استارت شود (کمبودِ حافظه/دیپلوی)، بازی گم می‌شود و _room_cleanup هیچ‌وقت
+# اجرا نمی‌شود → بازیکن‌ها در اتاق می‌مانند. تلگرام فهرستِ اعضا را به بات نمی‌دهد، پس هرکس که
+# لینک گرفته یا وارد شده با زمانش در گیست ثبت می‌شود (از ری‌استارت جان به در می‌برد) و هر ساعت:
+#   ۱) هرکس بیش از ۲۴ ساعت از ثبتش گذشته و هنوز داخل است بیرون می‌رود
+#   ۲) اگر باز کسی مانده که در دفتر نیست، ۲۴ ساعت بعد از اولین باری که دیده شد، با فهرستِ
+#      اسم‌های بات پیدا و بیرون می‌شود
+# ادمین‌ها و سازندهٔ گروه، و اتاقی که بازیِ زنده دارد، دست نمی‌خورند.
+ROOM_LOG_FILENAME = "mafia_room_log.json"
+ROOM_GUARD_SEC = 24 * 3600        # مهلتِ ماندن در اتاق
+ROOM_GUARD_EVERY = 3600           # هر چند وقت یک‌بار سرکشی
+ROOM_GUARD_PAUSE = 0.07           # مکثِ بینِ پرسیدنِ دو نفر از تلگرام
+# data: اتاق → {"u": {آیدی: زمان}, "seen": اولین باری که ناشناس دیده شد, "scan": چند ناشناس پیدا نشد}
+_ROOM_LOG = {"data": {}, "loaded": False, "dirty": False, "rooms": set(), "lock": None}
+
+
+def load_room_log():
+    """دفترِ اتاق‌ها از گیست. None یعنی خوانده نشد (با «خالی» فرق دارد)."""
+    try:
+        r = httpx.get(GIST_API_URL, headers={"Authorization": f"token {GH_TOKEN}",
+                                             "Accept": "application/vnd.github+json"})
+        if r.status_code != 200:
+            return None
+        content = ((r.json().get("files") or {}).get(ROOM_LOG_FILENAME) or {}).get("content")
+    except Exception as e:
+        print("⚠️ room log load:", e)
+        return None
+    try:
+        d = json.loads(content or "{}")
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def save_room_log(text: str) -> bool:
+    try:
+        r = httpx.patch(GIST_API_URL, headers={"Authorization": f"token {GH_TOKEN}",
+                                               "Accept": "application/vnd.github+json"},
+                        json={"files": {ROOM_LOG_FILENAME: {"content": text}}})
+        return r.status_code in (200, 201)
+    except Exception as e:
+        print("⚠️ room log save:", e)
+        return False
+
+
+async def _room_log_sync() -> bool:
+    """دفتر را (یک‌بار) از گیست می‌خواند و اگر چیزی عوض شده ذخیره می‌کند.
+    False یعنی دفتر هنوز خوانده نشده — پس نه چیزی رویش نوشته می‌شود نه کسی بیرون می‌رود."""
+    if _ROOM_LOG["lock"] is None:
+        _ROOM_LOG["lock"] = asyncio.Lock()
+    async with _ROOM_LOG["lock"]:
+        data = _ROOM_LOG["data"]
+        if not _ROOM_LOG["loaded"]:
+            old = await asyncio.to_thread(load_room_log)
+            if old is None:
+                return False
+            for rid, e in old.items():          # ثبت‌های تازهٔ همین اجرا مقدم‌اند
+                if not isinstance(e, dict):
+                    continue
+                cur = data.setdefault(rid, {"u": {}})
+                cur["u"] = {**(e.get("u") or {}), **cur["u"]}
+                for k in ("seen", "scan"):
+                    if k in e:
+                        cur.setdefault(k, e[k])
+            _ROOM_LOG["loaded"] = True
+        if _ROOM_LOG["dirty"]:
+            _ROOM_LOG["dirty"] = False
+            if not await asyncio.to_thread(save_room_log, json.dumps(data, ensure_ascii=False)):
+                _ROOM_LOG["dirty"] = True       # دفعهٔ بعد دوباره
+        return True
+
+
+def _room_log_note(rid, uids):
+    """✍️ این آدم‌ها همین حالا با این اتاق سروکار دارند (لینک گرفتند / وارد شدند)."""
+    now = int(time.time())
+    u = _ROOM_LOG["data"].setdefault(str(rid), {"u": {}})["u"]
+    new = False
+    for x in uids:
+        if x and now - int(u.get(str(x), 0) or 0) > ROOM_GUARD_EVERY:
+            new = True                          # کمتر از یک ساعت پیش ثبت شده → نوشتنِ دوباره لازم نیست
+            u[str(x)] = now
+    if new:
+        _ROOM_LOG["dirty"] = True
+        asyncio.create_task(_room_log_sync())
+
+
+async def room_join_note(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """🚪 هرکس واردِ اتاقِ مافیا شد ثبت می‌شود — حتی با لینکِ فورواردی."""
+    msg = update.effective_message
+    if not msg or not msg.new_chat_members:
+        return
+    rid = msg.chat.id
+    if (rid in _ROOM_LOG["rooms"] or str(rid) in _ROOM_LOG["data"]
+            or any(getattr(_g, "mafia_room_id", None) == rid for _g in store.games.values())):
+        _room_log_note(rid, [m.id for m in msg.new_chat_members if not m.is_bot])
+
+
+def _room_live_games(rid, now):
+    """بازی‌هایی که همین حالا این اتاق را دارند (کمتر از ۲۴ ساعت از گرفتنش گذشته)."""
+    return [g for g in store.games.values()
+            if getattr(g, "mafia_room_id", None) == rid
+            and now - (getattr(g, "mafia_room_taken_at", None) or 0) <= ROOM_GUARD_SEC]
+
+
+async def _room_guard_remove(bot, rid, uid, wait=True):
+    """بیرون‌کردنِ یک نفر (بی‌بنِ دائمی). True = بیرون رفت | False = داخل نبود | None = نشد، بعداً دوباره.
+    wait=False: اگر تلگرام گفت صبر کن، منتظر نمان (وسطِ شروعِ بازی)."""
+    for _ in range(3):
+        try:
+            cm = await bot.get_chat_member(rid, uid)
+            if not (cm.status == "member"
+                    or (cm.status == "restricted" and getattr(cm, "is_member", False))):
+                return False
+            await bot.ban_chat_member(rid, uid)
+            try:
+                await bot.unban_chat_member(rid, uid, only_if_banned=True)
+            except Exception:
+                pass
+            return True
+        except RetryAfter as e:
+            if not wait:
+                return None
+            await asyncio.sleep(float(e.retry_after) + 1)
+        except BadRequest:
+            return False                        # تلگرام چنین عضوی نمی‌شناسد (یا حذف‌شدنی نیست)
+        except Exception:
+            return None
+    return None
+
+
+async def _room_guard_room(ctx, rid):
+    bot, now = ctx.bot, time.time()
+    live = _room_live_games(rid, now)
+    for g in list(store.games.values()):        # 🎮 بازیِ رهاشده‌ای که هنوز اتاق را نگه داشته
+        if getattr(g, "mafia_room_id", None) == rid and not any(g is x for x in live):
+            if live:
+                g.mafia_room_id = g.mafia_room_link = None
+                g.mafia_room_members = set()
+            else:
+                await _room_cleanup(ctx, g)
+    keep = set()
+    for g in live:
+        keep |= {g.god_id} | set(g.mafia_room_members or set()) | _room_ref_keep(g)
+        keep |= {u for u, _n in (g.seats or {}).values()}
+    try:
+        adm = [a.user for a in await bot.get_chat_administrators(rid)]
+        me = await bot.get_chat_member(rid, bot.id)
+    except Exception as e:
+        print(f"⚠️ room guard {rid}:", type(e).__name__)
+        return
+    if not getattr(me, "can_restrict_members", False):
+        print(f"⚠️ room guard {rid}: بات دسترسیِ «حذف اعضا» ندارد")
+        return                                  # دفتر دست نخورد تا وقتی دسترسی داده شود
+    skip = {a.id for a in adm}
+    ent = _ROOM_LOG["data"].setdefault(str(rid), {"u": {}})
+    u = ent["u"]
+
+    def young(x):
+        return now - int(u.get(str(x), 0) or 0) <= ROOM_GUARD_SEC
+
+    out = 0
+    for x in [int(k) for k in u]:
+        if young(x) or x in keep:
+            continue
+        res = False if x in skip else await _room_guard_remove(bot, rid, x)
+        if res is None or young(x):             # نشد، یا همین وسط دوباره لینک گرفت
+            continue
+        u.pop(str(x), None)
+        _ROOM_LOG["dirty"] = True
+        out += bool(res)
+        await asyncio.sleep(ROOM_GUARD_PAUSE)
+
+    # 👤 کسی مانده که در دفتر نیست؟ (از قبل از نگهبان، یا ثبتش ذخیره نشده بود)
+    if not _room_live_games(rid, time.time()):
+        async def others():
+            return (await bot.get_chat_member_count(rid)) - 1 - sum(1 for a in adm if not a.is_bot)
+        left = await others()
+        if left <= 0:
+            if ent.pop("seen", None) is not None or ent.pop("scan", None) is not None:
+                ent.pop("scan", None)
+                _ROOM_LOG["dirty"] = True
+        elif not ent.get("seen"):
+            ent["seen"] = int(now)
+            _ROOM_LOG["dirty"] = True
+        elif now - ent["seen"] > ROOM_GUARD_SEC and ent.get("scan") != left:
+            known = set(await asyncio.to_thread(load_usernames_from_gist) or {})
+            for e in _ROOM_LOG["data"].values():
+                known |= {int(k) for k in e["u"]}
+            for g in store.games.values():
+                known |= {p for p, _n in (g.seats or {}).values()} | {g.god_id}
+            full = True
+            for x in known - skip - {None}:
+                if _room_live_games(rid, time.time()):
+                    full = False                # 🎮 همین وسط یک بازی این اتاق را گرفت → دست نگه دار
+                    break
+                if young(x):
+                    continue
+                res = await _room_guard_remove(bot, rid, x)
+                full = full and res is not None
+                if res:
+                    out += 1
+                    left -= 1
+                    if left <= 0:
+                        break
+                await asyncio.sleep(ROOM_GUARD_PAUSE)
+            if full:
+                left = await others()
+                if left <= 0:
+                    ent.pop("seen", None)
+                    ent.pop("scan", None)
+                else:
+                    ent["scan"] = left          # بات این‌ها را نمی‌شناسد؛ تا تعداد عوض نشده دوباره نگرد
+                    print(f"🧹 اتاق {rid}: {left} نفر ماند که بات نمی‌شناسد")
+                _ROOM_LOG["dirty"] = True
+    if out:
+        print(f"🧹 اتاق {rid}: {out} نفرِ جامانده بیرون رفت")
+
+
+async def _room_guard_sweep(bot):
+    rooms = await asyncio.to_thread(load_mafia_rooms)
+    if not rooms or not await _room_log_sync():
+        return
+    _ROOM_LOG["rooms"] = set(rooms)
+    for rid in [k for k in _ROOM_LOG["data"] if k not in {str(r) for r in rooms}]:
+        _ROOM_LOG["data"].pop(rid)              # اتاقی که دیگر ثبت‌شده نیست
+        _ROOM_LOG["dirty"] = True
+    for rid in rooms:
+        try:
+            await _room_guard_room(SimpleNamespace(bot=bot), rid)
+        except Exception as e:
+            print(f"⚠️ room guard {rid}:", e)
+    await _room_log_sync()
+
+
+async def room_guard_loop(app):
+    """🧹 هر ساعت یک دور سرکشی به اتاق‌های مافیا."""
+    await asyncio.sleep(120)                    # بالا آمدنِ بات سنگین‌تر نشود
+    while True:
+        try:
+            await _room_guard_sweep(app.bot)
+        except Exception as e:
+            print("⚠️ room guard:", e)
+        await asyncio.sleep(ROOM_GUARD_EVERY)
 
 
 async def addroom_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -31321,26 +31343,13 @@ async def cmd_lists(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             pass   # قبلاً پاک شده یا قابلِ حذف نیست → عادی ادامه بده
         g.last_seating_msg_id = None
 
-    # 📜 ارسال لیست بازیابی‌شده (🪑 اگر عکسِ میز بود، دوباره همان عکس)
-    msg = None
-    _img = g.last_snapshot.get("img") if isinstance(g.last_snapshot, dict) else None
-    _cap = g.last_snapshot.get("caption") if isinstance(g.last_snapshot, dict) else None
-    if _img and _cap and _seat_img_libs():
-        try:
-            _png = await asyncio.to_thread(render_seat_image, _img)
-            msg = await ctx.bot.send_photo(chat.id, photo=_png, caption=_cap,
-                                           parse_mode="HTML", reply_markup=kb)
-            g.seating_img = (msg.message_id, _seat_img_key(_img))
-        except Exception as e:
-            print("⚠️ lists photo:", e)
-            msg = None
-    if msg is None:
-        msg = await ctx.bot.send_message(
-            chat.id,
-            g.last_snapshot["text"],
-            parse_mode="HTML",
-            reply_markup=kb
-        )
+    # 📜 ارسال لیست بازیابی‌شده
+    msg = await ctx.bot.send_message(
+        chat.id,
+        g.last_snapshot["text"],
+        parse_mode="HTML",
+        reply_markup=kb
+    )
 
     # ✅ به‌روزرسانی آیدی پیام فعال
     g.last_seating_msg_id = msg.message_id
@@ -31654,6 +31663,8 @@ async def main():
     # 🤫 بازیِ تورنومنت: پیامِ تماشاچی‌ها (نه بازیکن، نه گاد، نه داور) از پخشِ نقش تا پایان پاک می‌شود
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.UpdateType.MESSAGE
                                    & ~filters.StatusUpdate.ALL, tourn_quiet_gate), group=-2)
+    # 🧹 ورود به اتاق‌های مافیا ثبت می‌شود (برای نگهبانِ ۲۴ ساعته)
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, room_join_note), group=-3)
     # 🎙 صدای سفارشیِ گادِ صوتی — فقط پیویِ سازنده؛ قبل از هندلرهای عمومیِ پیوی
     app.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & (filters.VOICE | filters.AUDIO) & _FullAdminFilter(),
@@ -31845,6 +31856,8 @@ async def main():
 
     # 📊 زمان‌بند آمار هفتگی
     asyncio.create_task(weekly_scheduler(app))
+    # 🧹 نگهبانِ اتاق‌های مافیا
+    asyncio.create_task(room_guard_loop(app))
 
     # ⏳ جلوگیری از خاموشی برنامه
     await asyncio.Event().wait()

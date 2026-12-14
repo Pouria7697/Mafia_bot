@@ -13,7 +13,3 @@ regex
 telethon
 py-tgcalls
 imageio-ffmpeg
-# 🪑 عکسِ میزِ گرد (لیستِ دایره‌ای) + چسباندن/راست‌به‌چپِ حروفِ فارسی
-Pillow
-arabic-reshaper
-python-bidi
