@@ -5,7 +5,7 @@ import threading
 import telegram.error
 import jdatetime
 import requests
-import json, httpx
+import json, httpx, base64, zlib
 import sys
 import re
 import asyncio
@@ -920,6 +920,22 @@ class GameState:
         self.sub_pick = getattr(self, "sub_pick", set()) or set()
 
 
+# ═══════════ 💾 بازی‌های در جریان روی گیست ═══════════
+#  دیسکِ رندر با هر دیپلوی/ری‌استارت پاک می‌شود. پس بازی‌های در جریان (و لیست‌های باز) هر
+#  LIVE_SAVE_EVERY ثانیه — فقط اگر چیزی عوض شده — روی گیست هم نوشته می‌شوند. موقعِ دیپلوی
+#  نسخهٔ قبلی با SIGTERM یک نسخهٔ «نهایی» می‌نویسد و نسخهٔ تازه تا LIVE_HANDOVER_WAIT ثانیه
+#  آپدیت‌ها را نگه می‌دارد تا همان را بردارد. بازیِ تمام‌شده در نوشتنِ بعدی از گیست می‌رود.
+LIVE_FILENAME = "mafia_live_games.json"
+LIVE_SAVE_EVERY = 15          # ⏱ هر چند ثانیه (اگر چیزی عوض شده)
+LIVE_HANDOVER_WAIT = 25       # ⏳ صبر برای نسخهٔ نهاییِ دیپلویِ قبلی (آپدیت‌ها نگه داشته می‌شوند)
+LIVE_POLL_SEC = 2
+LIVE_FRESH_SEC = 180          # نسخهٔ قدیمی‌تر از این = نسخهٔ قبلی دیگر زنده نیست → بی‌صبر برگردان
+LIVE_RETRY_SEC = 15           # گیست موقعِ بالا آمدن جواب نداد → هر چند ثانیه دوباره
+_LIVE = {"dirty": True, "blobs": {}, "written": None, "iid": os.urandom(5).hex(),
+         "boot": time.time(), "commit": os.environ.get("RENDER_GIT_COMMIT") or "",
+         "ready": None, "restored": False, "can_write": False, "stopping": False, "lock": None}
+
+
 class Store:
     def __init__(self, path=PERSIST_FILE):
         self.path = path
@@ -951,6 +967,7 @@ class Store:
             self.save()  # بعداً روی دیسک ذخیره کن
 
     def save(self):
+        _LIVE["dirty"] = True          # 💾 نوشتنِ بعدیِ گیست
         with open(self.path, "wb") as f:
             pickle.dump({
                 "scenarios": self.scenarios,
@@ -28154,27 +28171,43 @@ async def resetgame_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def add_seat_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not ctx.args or not ctx.args[0].isdigit():
-        await update.message.reply_text("Usage: /add <seat>")
+    _args = [str(a).translate(_FA_DIGITS) for a in (ctx.args or [])]
+    _seat_a = [a for a in _args if a.isdigit()]
+    _at = [a for a in _args if a.startswith("@") and len(a) > 1]      # 🔖 /add 3 @username
+    if not _seat_a:
+        await update.message.reply_text("Usage: /add <seat> (ریپلای روی پیامِ شخص)\n"
+                                        "ادمین‌های بات: /add <seat> @username")
         return
 
-    seat = int(ctx.args[0])
+    seat = int(_seat_a[0])
     uid = update.effective_user.id
     chat = update.effective_chat.id
     g = gs(chat)
 
-    if not await _is_god_or_admin(ctx, chat, uid, g):
+    if not (_is_full_admin(uid) or await _is_god_or_admin(ctx, chat, uid, g)):
         return
 
     if seat in g.seats:
         await update.message.reply_text("❌ Seat already taken.")
         return
 
-    if not update.message.reply_to_message:
+    if _at:
+        if not _is_full_admin(uid):
+            await update.message.reply_text("⛔ افزودن با @یوزرنیم فقط برای ادمین‌های بات است — "
+                                            "روی پیامِ خودِ شخص ریپلای کن و /add بزن.")
+            return
+        target_uid, _tn = await _resolve_target(ctx, update.message, _at[0])
+        if target_uid is None:
+            await update.message.reply_text(_tn, parse_mode="HTML")
+            return
+        if int(target_uid) < 0:
+            await update.message.reply_text("⚠️ این یوزرنیمِ یک گروه/کانال است، نه یک نفر.")
+            return
+    elif not update.message.reply_to_message:
         await update.message.reply_text("❌ Use this command by replying to a message from the user you want to add.")
         return
-
-    target_uid = update.message.reply_to_message.from_user.id
+    else:
+        target_uid = update.message.reply_to_message.from_user.id
 
     if blocked_info(target_uid):
         await update.message.reply_text("⛔ این بازیکن از بات محروم است و نمی‌تواند در لیست بنشیند.")
@@ -31833,6 +31866,303 @@ async def handle_voice_text_pm(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text(f"↩️ «{lbl}» به صدای پیش‌فرض برگشت." if had else f"ℹ️ «{lbl}» صدای سفارشی نداشت.")
 
 
+# ─── 💾 بازی‌های در جریان روی گیست ─────────────────────────────
+def _live_game_ok(g) -> bool:
+    """بازیِ در جریان یا لیستِ بازی که کسی در آن نشسته — نه تمام‌شده، نه خالی."""
+    try:
+        ph = getattr(g, "phase", "idle")
+        return isinstance(g, GameState) and ph != "ended" and (ph != "idle" or bool(g.seats))
+    except Exception:
+        return False
+
+
+def _live_quiet(g) -> bool:
+    """وسطِ ثبتِ یک اکت یا ۷ ثانیهٔ «اکت مجدد» نیست؟ (وگرنه وضعیت نیمه‌کاره است)"""
+    try:
+        lk = _GAME_ACT_LOCKS.get(id(g))
+        if lk is not None and lk.locked():
+            return False
+        if _redo_open_for_game(g):
+            return False
+        uids = {u for u, _n in (g.seats or {}).values()}
+        return not any(_ACT_OUTBOX.get(u) for u in uids)
+    except Exception:
+        return False
+
+
+def _live_blob(g):
+    try:
+        return base64.b64encode(zlib.compress(pickle.dumps(g, protocol=pickle.HIGHEST_PROTOCOL), 6)).decode("ascii")
+    except Exception as e:
+        print("⚠️ live pickle:", e)
+        return None
+
+
+def _live_collect() -> dict:
+    """گروه → نسخهٔ فشردهٔ بازی. بازیِ وسطِ اکت: آخرین نسخهٔ آرامش."""
+    out = {}
+    for chat, g in list(store.games.items()):
+        if not _live_game_ok(g):
+            continue
+        key = str(chat)
+        b = _live_blob(g) if _live_quiet(g) else None
+        b = b or _LIVE["blobs"].get(key)
+        if b:
+            out[key] = b
+    return out
+
+
+def _live_redo_list() -> list:
+    """اکت‌هایی که همین حالا در ۷ ثانیهٔ «اکت مجدد»اند: [گروه، بازیکن، پیام]."""
+    out = []
+    for uid, st in list(_REDO_WAIT.items()):
+        try:
+            mid = int(str(st.get("token", "")).split("-")[1])
+            g = _pm_game(uid)
+            chat = next((c for c, x in store.games.items() if x is g), None)
+            if chat is not None:
+                out.append([int(chat), int(uid), mid])
+        except Exception:
+            continue
+    return out
+
+
+def _live_headers():
+    return {"Authorization": f"token {GH_TOKEN}", "Accept": "application/vnd.github+json"}
+
+
+def _live_put(content) -> bool:
+    if not GH_TOKEN or not GIST_ID:
+        return False
+    try:
+        r = requests.patch(GIST_API_URL, headers=_live_headers(),
+                           json={"files": {LIVE_FILENAME: {"content": content}}}, timeout=15)
+        if r.status_code in (200, 201):
+            return True
+        print("❌ live save:", r.status_code)
+    except Exception as e:
+        print("❌ live save:", e)
+    return False
+
+
+def _live_get():
+    """→ (خوانده شد؟, نسخه یا None). بی‌کش (params) — نسخهٔ نهایی باید همان لحظه دیده شود."""
+    if not GH_TOKEN or not GIST_ID:
+        return False, None
+    try:
+        r = requests.get(GIST_API_URL, headers=_live_headers(), params={"live": f"{time.time():.3f}"}, timeout=15)
+        if r.status_code != 200:
+            print("❌ live read:", r.status_code)
+            return False, None
+        f = ((r.json() or {}).get("files") or {}).get(LIVE_FILENAME)
+        if not f:
+            return True, None
+        content = f.get("content")
+        if f.get("truncated"):
+            rr = requests.get(f.get("raw_url"), headers=_live_headers(), timeout=20)
+            if rr.status_code != 200:
+                return False, None
+            content = rr.content.decode("utf-8")
+        snap = json.loads(content) if content else None
+        return True, (snap if isinstance(snap, dict) else None)
+    except Exception as e:
+        print("❌ live read:", e)
+        return False, None
+
+
+def _live_unpack(snap) -> dict:
+    out = {}
+    for key, b in ((snap or {}).get("games") or {}).items():
+        try:
+            g = pickle.loads(zlib.decompress(base64.b64decode(b)))
+            if not isinstance(g, GameState):
+                continue
+            g.__post_init__()
+            g.auto_vote_running = False     # رأی‌گیریِ اتوماتِ نیمه‌کاره → گاد دوباره بزند
+            g.dealing_ts = None
+            out[int(key)] = g
+        except Exception as e:
+            print(f"⚠️ live restore {key}:", e)
+    return out
+
+
+async def _live_write(final=False, redo=None, force=False) -> bool:
+    if _LIVE["lock"] is None:
+        _LIVE["lock"] = asyncio.Lock()
+    async with _LIVE["lock"]:
+        blobs = _live_collect()
+        _LIVE["blobs"] = blobs
+        if not (final or force) and blobs == _LIVE["written"]:
+            return True
+        content = json.dumps({"v": 1, "iid": _LIVE["iid"], "commit": _LIVE["commit"], "boot": _LIVE["boot"],
+                              "ts": time.time(), "final": bool(final), "games": blobs, "redo": redo or []})
+        ok = await asyncio.to_thread(_live_put, content)
+        if ok:
+            _LIVE["written"] = blobs
+        return ok
+
+
+async def live_save_loop():
+    tick = 0
+    while not _LIVE["stopping"]:
+        await asyncio.sleep(LIVE_SAVE_EVERY)
+        tick += 1
+        if _LIVE["stopping"] or not _LIVE["can_write"]:
+            continue
+        if not (_LIVE["dirty"] or tick % 4 == 0):
+            continue
+        _LIVE["dirty"] = False
+        try:
+            if not await _live_write():
+                _LIVE["dirty"] = True
+        except Exception as e:
+            _LIVE["dirty"] = True
+            print("⚠️ live loop:", e)
+
+
+async def _live_hold():
+    """⏳ تا برگشتنِ بازی‌ها، آپدیتِ تازه پردازش نشود (وگرنه روی وضعیتِ خالی اجرا می‌شد)."""
+    ev = _LIVE.get("ready")
+    if ev is not None and not ev.is_set():
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=LIVE_HANDOVER_WAIT + 20)
+        except Exception:
+            pass
+
+
+async def _live_after_restore(bot, games, redo, final):
+    """🔁 بعد از برگرداندن: ضبط، اکتِ نیمه‌کاره و خبر به گاد."""
+    try:
+        if voice_god.ready():
+            for _rc, _rg in games.items():
+                if getattr(_rg, "rec_title", None) and getattr(_rg, "game_start_ts", None):
+                    voice_god.record_watch(_rc, _rg.rec_title, since=_rg.game_start_ts)
+    except Exception as e:
+        print("⚠️ live rec re-arm:", e)
+    # ⏪ اکتی که وسطِ ۷ ثانیهٔ «اکت مجدد» بود ثبت نشده → همان پرامپت با دکمه‌هایش برمی‌گردد
+    for item in redo or []:
+        try:
+            chat, uid, mid = int(item[0]), int(item[1]), int(item[2])
+            g = store.games.get(chat)
+            pr = (getattr(g, "night_prompt_cache", None) or {}).get(uid) if g is not None else None
+            if not pr or not pr[1] or not (getattr(g, "night_active", False)
+                                            or getattr(g, "maarefe_active", False)
+                                            or getattr(g, "pr_day_active", False)):
+                continue
+            try:
+                await bot.edit_message_text(chat_id=_pm_target(uid), message_id=mid,
+                                            text=pr[0], reply_markup=_kb_load(pr[1]))
+            except Exception:
+                await bot.send_message(_pm_target(uid), pr[0], reply_markup=_kb_load(pr[1]))
+            await bot.send_message(_pm_target(uid), "🔄 بات ری‌استارت شد و اکتِ آخرت ثبت نشد — دوباره بزن.")
+        except Exception as e:
+            print("⚠️ live redo:", e)
+    for _rc, _rg in games.items():
+        if getattr(_rg, "phase", "idle") == "idle" or not getattr(_rg, "god_id", None):
+            continue
+        txt = ("🔄 بات ری‌استارت شد و بازی از همان‌جا ادامه دارد.\n"
+               "⏱ اگر تایمری در حال شمارش بود، دوباره بزن.")
+        if not final:
+            txt += ("\n⚠️ ممکن است کارهای چند ثانیهٔ آخرِ قبل از قطعی ثبت نشده باشد؛ اگر کسی اکتش را "
+                    "زده ولی ثبت نشده، با «🎛 اکت دستی» برایش بزن.")
+        try:
+            await bot.send_message(_rg.god_id, txt)
+        except Exception:
+            pass
+
+
+async def live_restore(bot):
+    """♻️ بعد از باز شدنِ پورت: صبر برای نسخهٔ نهاییِ دیپلویِ قبلی، بعد برگرداندنِ بازی‌ها."""
+    if not GH_TOKEN or not GIST_ID:
+        if _LIVE.get("ready") is not None:
+            _LIVE["ready"].set()
+        return
+    games, redo, final, got = {}, [], False, False
+    try:
+        t0 = time.time()
+        snap = None
+        while True:
+            ok, s = await asyncio.to_thread(_live_get)
+            if ok:
+                got, snap = True, s
+                if (s is None or s.get("iid") == _LIVE["iid"] or s.get("final")
+                        or time.time() - float(s.get("ts") or 0) > LIVE_FRESH_SEC):
+                    break
+            if time.time() - t0 >= LIVE_HANDOVER_WAIT:
+                break
+            await asyncio.sleep(LIVE_POLL_SEC)
+        if got and snap and snap.get("iid") != _LIVE["iid"]:
+            final = bool(snap.get("final"))
+            games = _live_unpack(snap)
+            for chat, g in games.items():
+                store.games[chat] = g
+            redo = snap.get("redo") or []
+            _LIVE["blobs"] = {k: v for k, v in (snap.get("games") or {}).items() if int(k) in games}
+            if games:
+                store.save()
+                print(f"♻️ {len(games)} بازی/لیست از گیست برگشت (نهایی: {final})")
+    except Exception as e:
+        print("⚠️ live restore:", e)
+    finally:
+        _LIVE["ready"].set()
+    # گیست جواب نداد → تا خوانده نشده چیزی نوشته نمی‌شود (وگرنه نسخهٔ سالمِ روی گیست پاک می‌شد)
+    while not got and not _LIVE["stopping"]:
+        await asyncio.sleep(LIVE_RETRY_SEC)
+        ok, snap = await asyncio.to_thread(_live_get)
+        if not ok:
+            continue
+        got = True
+        if snap and snap.get("iid") != _LIVE["iid"]:
+            final = bool(snap.get("final"))
+            redo = []
+            for chat, g in _live_unpack(snap).items():
+                if not _live_game_ok(store.games.get(chat)):     # این مدت بازیِ تازه‌ای باز نشده
+                    store.games[chat] = g
+                    games[chat] = g
+            if games:
+                store.save()
+                print(f"♻️ (با تأخیر) {len(games)} بازی/لیست از گیست برگشت")
+    _LIVE["restored"] = True
+    try:
+        await _live_after_restore(bot, games, redo, final)
+    except Exception as e:
+        print("⚠️ live after restore:", e)
+    _LIVE["can_write"] = True
+    _LIVE["dirty"] = True
+    try:
+        await _live_write(force=True)
+    except Exception as e:
+        print("⚠️ live first write:", e)
+    _LIVE.setdefault("tasks", []).append(asyncio.create_task(live_save_loop()))   # 📌 ارجاع نگه داشته شود
+    # 🛡 نسخهٔ قبلی دیرتر از صبرِ ما نوشت → نسخهٔ خودمان دوباره نوشته شود
+    for _ in range(9):
+        await asyncio.sleep(10)
+        if _LIVE["stopping"]:
+            return
+        ok, s = await asyncio.to_thread(_live_get)
+        if ok and s and s.get("iid") != _LIVE["iid"] and float(s.get("boot") or 0) < _LIVE["boot"]:
+            await _live_write(force=True)
+
+
+async def _live_shutdown():
+    """🛑 SIGTERM (دیپلویِ تازه): آخرین وضعیت روی گیست، بعد خروج."""
+    if _LIVE["stopping"]:
+        return
+    _LIVE["stopping"] = True
+    print("🛑 SIGTERM — ذخیرهٔ نهاییِ بازی‌ها روی گیست…")
+    try:
+        if _LIVE["restored"]:
+            ok = await asyncio.wait_for(_live_write(final=True, redo=_live_redo_list()), timeout=20)
+            print("💾 ذخیرهٔ نهایی:", "انجام شد" if ok else "ناموفق")
+    except Exception as e:
+        print("⚠️ live shutdown:", e)
+    try:
+        store.save()
+    except Exception:
+        pass
+    os._exit(0)
+
+
 async def main():
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_error_handler(on_error)
@@ -32001,6 +32331,9 @@ async def main():
     aio_app.router.add_get("/", lambda req: web.Response(text="OK"))
 
     async def webhook_handler(request):
+        if _LIVE["stopping"]:
+            return web.Response(status=503)   # 🛑 در حالِ خاموشی — تلگرام دوباره (به نسخهٔ تازه) می‌فرستد
+        await _live_hold()                    # ♻️ تا برگشتنِ بازی‌ها از گیست
         data = await request.json()
         update = Update.de_json(data, app.bot)
         # 🐌 سنجشِ زمانِ پردازش — همانی که تلگرام منتظرش می‌ماند
@@ -32021,6 +32354,8 @@ async def main():
     webhook_url = f"https://mafia-bot-259u.onrender.com/{TOKEN}"
     await app.bot.set_webhook(webhook_url)
 
+    _LIVE["ready"] = asyncio.Event()
+
     # 🟢 اجرای سرور aiohttp
     runner = web.AppRunner(aio_app)
     await runner.setup()
@@ -32030,6 +32365,15 @@ async def main():
 
     # ▶️ اجرای اپلیکیشن
     await app.start()
+
+    # 💾 بازی‌های در جریان: برگرداندن از گیست + ذخیرهٔ نهایی موقعِ دیپلوی
+    _LIVE.setdefault("tasks", []).append(asyncio.create_task(live_restore(app.bot)))
+    try:
+        import signal
+        asyncio.get_running_loop().add_signal_handler(
+            signal.SIGTERM, lambda: asyncio.ensure_future(_live_shutdown()))
+    except Exception as _se:
+        print("ℹ️ SIGTERM handler:", _se)
 
     # 📊 زمان‌بند آمار هفتگی
     asyncio.create_task(weekly_scheduler(app))
