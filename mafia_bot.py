@@ -978,13 +978,19 @@ def save_scenarios_to_gist(scenarios):
     }
 
     try:
-        httpx.patch(url, headers=headers, json=data)
+        r = httpx.patch(url, headers=headers, json=data)
+        if r.status_code not in (200, 201):
+            print("❌ save_scenarios failed:", r.status_code)
+            return False
+        return True
     except Exception as e:
         print("❌ save_scenarios error:", e)
+        return False
 
-def load_scenarios_from_gist():
+def load_scenarios_from_gist(strict=False):
+    """strict=True: خطا → None (نه لیستِ خالی) — تا با لیستِ خالی روی گیست ننویسیم و همه پاک نشوند."""
     if not GH_TOKEN or not GIST_ID:
-        return []
+        return None if strict else []
 
     url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {
@@ -1001,10 +1007,10 @@ def load_scenarios_from_gist():
             return [Scenario(name=s["name"], roles=s["roles"]) for s in data.get("scenarios", [])]
         else:
             print("❌ Gist fetch failed:", response.status_code)
-            return []
+            return None if strict else []
     except Exception as e:
         print("❌ load_scenarios error:", e)
-        return []
+        return None if strict else []
 def load_usernames_from_gist():
     try:
         url = f"https://api.github.com/gists/{GIST_ID}"
@@ -7193,6 +7199,7 @@ def text_seating_keyboard(g: GameState) -> InlineKeyboardMarkup:
 def settings_keyboard() -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("➕ سناریو جدید", callback_data="add_scenario")],
+        [InlineKeyboardButton("🗑 حذف سناریو", callback_data="scdel_open")],
         [InlineKeyboardButton("📝 تغییر رویداد", callback_data="change_event")],
         [InlineKeyboardButton("📅 تغییر تاریخ", callback_data="change_date")],
         [InlineKeyboardButton("⏰ تغییر ساعت", callback_data="change_time")],
@@ -9563,6 +9570,154 @@ def kb_choose_scenarios_for(size: int) -> InlineKeyboardMarkup:
             for i, s in enumerate(options)]
     rows.append([InlineKeyboardButton("⬅️ انتخاب ظرفیت دیگر", callback_data="scchange_again")])
     return InlineKeyboardMarkup(rows)
+
+
+# ─── 🗑 حذفِ سناریو با دکمه (تنظیماتِ لیست) — فقط ادمین‌های بات ───────────────
+#  ظرفیت (از کم به زیاد) → سناریوهای همان ظرفیت → تأیید. لیست هر بار از گیست خوانده
+#  می‌شود؛ اگر گیست جواب ندهد چیزی پاک یا نوشته نمی‌شود.
+_SCDEL_LOCK = asyncio.Lock()
+
+
+def _scdel_size(s) -> int:
+    try:
+        return int(sum(int(v) for v in (s.roles or {}).values()))
+    except Exception:
+        return 0
+
+
+def _scdel_key(s) -> str:
+    """🔑 شناسهٔ کوتاهِ یک سناریو (اسم + نقش‌ها) — جای شماره، که با هر حذف/افزودن جابه‌جا می‌شود."""
+    import hashlib
+    raw = json.dumps([str(s.name), sorted((str(k), str(v)) for k, v in (s.roles or {}).items())],
+                     ensure_ascii=False)
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()[:10]
+
+
+def _scdel_sizes_kb(scens) -> InlineKeyboardMarkup:
+    sizes = sorted({_scdel_size(s) for s in scens if _scdel_size(s) > 0})
+    rows, row = [], []
+    for n in sizes:
+        row.append(InlineKeyboardButton(f"{n} نفره", callback_data=f"scdel_n_{n}"))
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("✖️ بستن", callback_data="scdel_x")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _scdel_edit(q, text, kb=None):
+    try:
+        await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            print("⚠️ scdel edit:", e)
+    except Exception as e:
+        print("⚠️ scdel edit:", e)
+
+
+async def handle_scen_del_callback(update, ctx):
+    q = update.callback_query
+    if not q or not q.message:
+        return
+    if not _is_full_admin(q.from_user.id):
+        await safe_q_answer(q, "⛔ فقط ادمین‌های بات می‌توانند سناریو حذف کنند.", show_alert=True)
+        return
+    data = q.data or ""
+    chat_id = q.message.chat.id
+
+    if data == "scdel_x":
+        await safe_q_answer(q)
+        try:
+            await q.message.delete()
+        except Exception:
+            await _scdel_edit(q, "✖️ بسته شد.")
+        return
+
+    if data in ("scdel_open", "scdel_sizes"):
+        await safe_q_answer(q)
+        fresh = await asyncio.to_thread(load_scenarios_from_gist, True)
+        if fresh is not None:
+            store.scenarios = fresh
+        scens = list(store.scenarios or [])
+        if not scens:
+            txt = ("⚠️ لیستِ سناریوها از گیست خوانده نشد — چند لحظهٔ دیگر دوباره بزن." if fresh is None
+                   else "ℹ️ هیچ سناریویی ثبت نشده.")
+            if data == "scdel_open":
+                await ctx.bot.send_message(chat_id, txt)
+            else:
+                await _scdel_edit(q, txt)
+            return
+        txt = "🗑 <b>حذفِ سناریو</b>\nظرفیت را انتخاب کن:"
+        if data == "scdel_open":
+            await ctx.bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=_scdel_sizes_kb(scens))
+        else:
+            await _scdel_edit(q, txt, _scdel_sizes_kb(scens))
+        return
+
+    if data.startswith("scdel_n_"):
+        await safe_q_answer(q)
+        try:
+            n = int(data[len("scdel_n_"):])
+        except Exception:
+            return
+        opts = [s for s in (store.scenarios or []) if _scdel_size(s) == n]
+        if not opts:
+            await _scdel_edit(q, f"ℹ️ سناریوی {n} نفره‌ای نمانده.\n\nظرفیت را انتخاب کن:",
+                              _scdel_sizes_kb(store.scenarios or []))
+            return
+        rows = [[InlineKeyboardButton(str(s.name), callback_data=f"scdel_p_{_scdel_key(s)}")] for s in opts]
+        rows.append([InlineKeyboardButton("⬅️ ظرفیت دیگر", callback_data="scdel_sizes"),
+                     InlineKeyboardButton("✖️ بستن", callback_data="scdel_x")])
+        await _scdel_edit(q, f"🗑 <b>سناریوهای {n} نفره</b> — کدام حذف شود؟", InlineKeyboardMarkup(rows))
+        return
+
+    if data.startswith("scdel_p_"):
+        key = data[len("scdel_p_"):]
+        s = next((x for x in (store.scenarios or []) if _scdel_key(x) == key), None)
+        if s is None:
+            await safe_q_answer(q, "این سناریو دیگر در لیست نیست.", show_alert=True)
+            await _scdel_edit(q, "🗑 <b>حذفِ سناریو</b>\nظرفیت را انتخاب کن:", _scdel_sizes_kb(store.scenarios or []))
+            return
+        await safe_q_answer(q)
+        n = _scdel_size(s)
+        roles_txt = "، ".join(escape(str(r), quote=False) + (f" ×{c}" if str(c) != "1" else "")
+                              for r, c in (s.roles or {}).items())
+        await _scdel_edit(
+            q,
+            f"⚠️ سناریوی «<b>{escape(str(s.name), quote=False)}</b>» ({n} نفره) حذف شود؟\n"
+            f"🎭 {roles_txt}\n\nاین کار برگشت ندارد.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("✅ تأیید حذف", callback_data=f"scdel_y_{key}"),
+                                   InlineKeyboardButton("⬅️ برگشت", callback_data=f"scdel_n_{n}")]]))
+        return
+
+    if data.startswith("scdel_y_"):
+        key = data[len("scdel_y_"):]
+        await safe_q_answer(q)
+        async with _SCDEL_LOCK:
+            fresh = await asyncio.to_thread(load_scenarios_from_gist, True)
+            if fresh is None:
+                await _scdel_edit(q, "⚠️ گیست الان جواب نداد — چیزی حذف نشد. چند لحظهٔ دیگر دوباره «تأیید حذف» را بزن.",
+                                  q.message.reply_markup)
+                return
+            idx = next((i for i, x in enumerate(fresh) if _scdel_key(x) == key), None)
+            if idx is None:
+                store.scenarios = fresh
+                await _scdel_edit(q, "ℹ️ این سناریو از قبل حذف شده بود.")
+                return
+            gone = fresh.pop(idx)
+            if not await asyncio.to_thread(save_scenarios_to_gist, fresh):
+                fresh.insert(idx, gone)
+                store.scenarios = fresh
+                await _scdel_edit(q, "⚠️ ذخیره روی گیست ناموفق بود — چیزی حذف نشد. دوباره «تأیید حذف» را بزن.",
+                                  q.message.reply_markup)
+                return
+            store.scenarios = fresh
+            store.save()
+        await _scdel_edit(q, f"🗑 سناریوی «<b>{escape(str(gone.name), quote=False)}</b>» "
+                             f"({_scdel_size(gone)} نفره) حذف شد.")
+        return
 
 
 
@@ -24440,6 +24595,11 @@ async def callback_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await handle_del_event_callback(update, ctx)
         return
 
+    # 🗑 حذفِ سناریو از تنظیماتِ لیست (فقط ادمین‌های بات)
+    if _q and _q.data and _q.data.startswith("scdel_"):
+        await handle_scen_del_callback(update, ctx)
+        return
+
     # 🔄 تأیید/انصرافِ «اصلاحِ برنده» (مدیرانِ اصلی — داخلِ گروه)
     # 🏆 تأیید/اصلاحِ کارنامهٔ تورنومنت (پیویِ داوران)
     if _q and _q.data and _q.data.startswith("tq_"):
@@ -28683,7 +28843,7 @@ _ADM_HELP = (
     "<b>در گروه:</b>\n"
     "• <code>/active</code> / <code>/deactivate</code> — فعال/غیرفعال کردنِ گروه برای آمار\n"
     "• <code>/addroom</code> / <code>/delroom</code> — ثبت/حذفِ گروه به‌عنوان اتاقِ چتِ مافیا\n"
-    "• <code>/addscenario</code> ، <code>/removescenario</code> — سناریو\n"
+    "• <code>/removescenario</code> — حذفِ سناریو (یا دکمهٔ «🗑 حذف سناریو» در تنظیماتِ لیست)\n"
     "• <code>/addmafia &lt;نقش&gt;</code> — افزودن به فهرستِ نقش‌های مافیا\n"
     "• <code>/moveuser &lt;آیدی قدیم&gt; &lt;آیدی جدید&gt;</code> — انتقالِ کاملِ آمارِ "
     "یک بازیکن به آیدیِ تازه (اکانتِ پاک‌شده)\n"
@@ -30599,6 +30759,17 @@ async def handle_direct_name_input(update: Update, ctx: ContextTypes.DEFAULT_TYP
             indep_roles   = g.adding_scenario_data["indep"]
             cards         = g.adding_scenario_data["cards"]
 
+            # ⚠️ لیستِ سناریوها همین حالا از گیست — اگر خوانده نشد هیچ چیزی نوشته نمی‌شود
+            #    (وگرنه با لیستِ خالیِ حافظه روی گیست می‌نوشت و همهٔ سناریوها پاک می‌شد)
+            fresh_scens = await asyncio.to_thread(load_scenarios_from_gist, True)
+            if fresh_scens is None:
+                g.adding_scenario_last = datetime.now()
+                store.save()
+                await ctx.bot.send_message(
+                    chat_id, "⚠️ گیست الان جواب نداد و سناریو ذخیره نشد (لیستِ سناریوها دست نخورد).\n"
+                             "چند لحظهٔ دیگر همین پیامِ کارت‌ها را دوباره بفرست.")
+                return
+
             # --- مافیا ---
             mafia_set = load_mafia_roles() or set()
             mafia_set |= set(mafia_roles)
@@ -30637,9 +30808,16 @@ async def handle_direct_name_input(update: Update, ctx: ContextTypes.DEFAULT_TYP
             roles.update(indep_counts)
 
             new_scenario = Scenario(name, roles)
-            store.scenarios.append(new_scenario)
+            fresh_scens.append(new_scenario)
+            if not save_scenarios_to_gist(fresh_scens):
+                g.adding_scenario_last = datetime.now()
+                store.save()
+                await ctx.bot.send_message(
+                    chat_id, "⚠️ ذخیرهٔ سناریو روی گیست ناموفق بود.\n"
+                             "چند لحظهٔ دیگر همین پیامِ کارت‌ها را دوباره بفرست.")
+                return
+            store.scenarios = fresh_scens
             store.save()
-            save_scenarios_to_gist(store.scenarios)
 
             # پاکسازی وضعیت
             g.adding_scenario_step = None
@@ -31733,8 +31911,7 @@ async def main():
     app.add_handler(CommandHandler("delmsg", delmsg_cmd, filters=group_filter))
     # 🔒 مدیریتِ سناریو/نقش/کارت — فقط ادمینِ اصلیِ بات
     _owner = _FullAdminFilter()
-    app.add_handler(CommandHandler("addscenario", addscenario, filters=_owner))
-    app.add_handler(CommandHandler("listscenarios", list_scenarios, filters=_owner))
+    # ⛔ /addscenario و /listscenarios غیرفعال‌اند — دکمه‌های «➕ سناریو جدید» / «🗑 حذف سناریو» در تنظیماتِ لیست
     app.add_handler(CommandHandler("removescenario", remove_scenario, filters=_owner))
     app.add_handler(CommandHandler("moveuser", cmd_moveuser, filters=_owner))
     # 👮 دادنِ دسترسیِ کامل — داخلِ خودِ تابع فقط ADMIN_ID اجازه دارد
