@@ -28172,11 +28172,12 @@ async def resetgame_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def add_seat_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _args = [str(a).translate(_FA_DIGITS) for a in (ctx.args or [])]
-    _seat_a = [a for a in _args if a.isdigit()]
+    _seat_a = [a for a in _args if a.isdigit() and len(a) <= 2]       # صندلی: عددِ کوتاه
     _at = [a for a in _args if a.startswith("@") and len(a) > 1]      # 🔖 /add 3 @username
+    _at += [a for a in _args if a.isdigit() and len(a) >= 5]          # 🔢 /add 3 123456789
     if not _seat_a:
         await update.message.reply_text("Usage: /add <seat> (ریپلای روی پیامِ شخص)\n"
-                                        "ادمین‌های بات: /add <seat> @username")
+                                        "ادمین‌های بات: /add <seat> @username یا /add <seat> آیدیِ‌عددی")
         return
 
     seat = int(_seat_a[0])
@@ -28193,7 +28194,7 @@ async def add_seat_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if _at:
         if not _is_full_admin(uid):
-            await update.message.reply_text("⛔ افزودن با @یوزرنیم فقط برای ادمین‌های بات است — "
+            await update.message.reply_text("⛔ افزودن با @یوزرنیم یا آیدیِ عددی فقط برای ادمین‌های بات است — "
                                             "روی پیامِ خودِ شخص ریپلای کن و /add بزن.")
             return
         target_uid, _tn = await _resolve_target(ctx, update.message, _at[0])
