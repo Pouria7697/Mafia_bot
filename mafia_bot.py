@@ -4471,6 +4471,26 @@ def _tourn_is_list_cmd(text) -> bool:
     return str(text or "").replace(chr(0x200c), "").replace(" ", "").strip() in _TOURN_LIST_WORDS
 
 
+TOURN_TAG_CHUNK = 25                  # 🔔 چند تگ در هر پیام
+
+
+def _tourn_is_tag_cmd(text) -> bool:
+    return str(text or "").replace(chr(0x200c), "").strip() == "تگ"
+
+
+async def _tourn_tag_all(ctx, msg, t):
+    """🔔 «تگ»: همهٔ شرکت‌کننده‌های تورنومنت تگ می‌شوند — لیست باز باشد یا نه."""
+    rows = sorted((t.get("roster") or {}).keys(), key=lambda u: _tourn_raw_name(t, u))
+    if not rows:
+        await msg.reply_text("⚠️ هنوز شرکت‌کننده‌ای در تورنومنت ثبت نشده.")
+        return
+    for i in range(0, len(rows), TOURN_TAG_CHUNK):
+        part = rows[i:i + TOURN_TAG_CHUNK]
+        head = [f"🔔 <b>شرکت‌کننده‌های تورنومنت ({len(rows)} نفر)</b>", ""] if i == 0 else []
+        await msg.reply_text(chr(10).join(head + [f"• {_tourn_mention(t, u)}" for u in part]),
+                             parse_mode="HTML")
+
+
 def _tourn_list_text(t) -> str:
     """📋 داورها + شرکت‌کننده‌ها + قدمِ بعدیِ همین مرحله."""
     stage = t.get("setup")
@@ -4506,6 +4526,11 @@ async def _tourn_setup_text(ctx, msg, g, uid, text) -> bool:
         if _tourn_names_sync(t, getattr(g, "user_names", None)):
             _tourn_save(chat_id, t)
         await msg.reply_text(_tourn_list_text(t), parse_mode="HTML")
+        return True
+    if admin and _tourn_is_tag_cmd(text):         # 🔔 «تگ» — فقط ادمین‌های بات
+        if _tourn_names_sync(t, getattr(g, "user_names", None)):
+            _tourn_save(chat_id, t)
+        await _tourn_tag_all(ctx, msg, t)
         return True
     if admin and await _tourn_ref_text(ctx, msg, t, stage, text, g):
         return True
