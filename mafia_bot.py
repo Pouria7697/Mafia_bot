@@ -4425,6 +4425,7 @@ async def _tourn_ref_text(ctx, msg, t, stage, text, g=None) -> bool:
     if not names_ok:
         names = dict(getattr(g, "user_names", None) or {})
     added, failed, noname, to_file = [], [], [], {}
+    added_u = []
     for key, nm in people:
         u, nm2 = await _tourn_resolve(ctx, key, nm, names)
         if u is None:
@@ -4438,12 +4439,16 @@ async def _tourn_ref_text(ctx, msg, t, stage, text, g=None) -> bool:
             noname.append(nm2)
         t.setdefault("refs", {})[u] = nm2
         added.append(nm2)
+        added_u.append(u)
     _tourn_save(chat_id, t)
     if to_file and names_ok:
         await _names_file_put(to_file)
+    join_note = ""
+    for _u in added_u:                    # 🧑‍⚖️ کارنامهٔ بازی‌های هنوز تأییدنشده هم
+        join_note += _tourn_join_note(*await _tourn_ref_join_pending(ctx, chat_id, t, _u))
     out = []
     if added:
-        out.append("🧑‍⚖️ داور شد: " + "، ".join(escape(str(x), quote=False) for x in added))
+        out.append("🧑‍⚖️ داور شد: " + "، ".join(escape(str(x), quote=False) for x in added) + join_note)
     if noname:
         out.append("ℹ️ این‌ها در بات اسم ندارند و فعلاً اسمِ تلگرام/آیدی‌شان آمد: "
                    + "، ".join(escape(str(x), quote=False) for x in noname)
@@ -4865,8 +4870,9 @@ async def _tourn_reply_cmd(ctx, msg, g, uid, text) -> bool:
         _tourn_save(chat_id, t)
         if save and names_ok:
             await _names_file_put({int(tid_s): save})
+        join_note = _tourn_join_note(*await _tourn_ref_join_pending(ctx, chat_id, t, tid_s))
         await msg.reply_text((f"✏️ اسمِ داور «{nm}» شد." if was
-                              else f"🧑‍⚖️ «{nm}» داور شد (مجموع {len(t['refs'])} داور).") + note)
+                              else f"🧑‍⚖️ «{nm}» داور شد (مجموع {len(t['refs'])} داور).") + join_note + note)
         return True
 
     if norm in ("شرکت‌کننده", "شرکت کننده", "عضو تورنومنت") or m_part:
@@ -5883,6 +5889,48 @@ async def _tourn_game_done(ctx, chat_id, g, scores, event_num, date_str):
                       if sent else "🏆 کارنامهٔ این بازی ثبت شد؛ بعد از تأیید همین‌جا اعلام می‌شود."))
     except Exception:
         pass
+
+
+async def _tourn_ref_join_pending(ctx, chat_id, t, u):
+    """🧑‍⚖️ داوری که بعد از پایانِ یک بازی اضافه شد (یا دوباره «داور» زده شد): کارنامهٔ بازی‌هایی
+    که هنوز تأیید نشده‌اند برایش می‌رود و در میانگینِ همان بازی‌ها شریک می‌شود.
+    → (شماره‌بازی‌هایی که رفت، شماره‌بازی‌هایی که نرسید)."""
+    u = str(u)
+    tid = t.get("tid", 0)
+    sent, failed = [], []
+    for idx, game in enumerate(t.get("games") or []):
+        if game.get("status") != "pending" or game.get("fallback_admin"):
+            continue
+        refs = [str(r) for r in (game.get("refs") or [])]
+        if u in refs:
+            continue
+        try:
+            m = await ctx.bot.send_message(int(u), _tourn_card_text(t, game, ref=u), parse_mode="HTML",
+                                           reply_markup=_tourn_card_kb(chat_id, tid, idx, game))
+        except Exception as e:
+            print("⚠️ tourn late ref card:", u, e)
+            failed.append(game.get("no"))
+            continue
+        game["refs"] = refs + [u]
+        game.setdefault("msgs", {})[u] = m.message_id
+        sent.append(idx)
+    if sent:
+        for idx in sent:
+            _tourn_recalc(t, t["games"][idx])
+        _tourn_save(chat_id, t)
+        for idx in sent:
+            await _tourn_refresh_cards(ctx, chat_id, t, idx)   # «کارنامهٔ تو» وقتی حالا چند داور است
+    return [t["games"][i].get("no") for i in sent], failed
+
+
+def _tourn_join_note(sent, failed) -> str:
+    out = ""
+    if sent:
+        out += "\n📨 کارنامهٔ بازیِ " + "، ".join(str(x) for x in sent) + " هم برایش رفت."
+    if failed:
+        out += ("\n⚠️ کارنامهٔ بازیِ " + "، ".join(str(x) for x in failed) + " برایش نرفت — باید یک بار "
+                "بات را /start کند، بعد دوباره «داور» بزن.")
+    return out
 
 
 async def _tourn_refresh_cards(ctx, chat_id, t, idx, kb=True):
@@ -32151,6 +32199,15 @@ async def _live_shutdown():
         return
     _LIVE["stopping"] = True
     print("🛑 SIGTERM — ذخیرهٔ نهاییِ بازی‌ها روی گیست…")
+    # 🏆 برگهٔ داوری با ۲۰ ثانیه تأخیر ذخیره می‌شود — همین حالا، وگرنه آخرین نمره‌ها می‌پرید
+    for _tc, _tt in list(_TOURN_SAVE_SOON.items()):
+        try:
+            _tt.cancel()
+            _rec = _tourn_rec(_tc)
+            if _rec is not None:
+                await asyncio.wait_for(asyncio.to_thread(_tourn_save, _tc, _rec), timeout=15)
+        except Exception as e:
+            print("⚠️ tourn flush:", e)
     try:
         if _LIVE["restored"]:
             ok = await asyncio.wait_for(_live_write(final=True, redo=_live_redo_list()), timeout=20)
